@@ -1,0 +1,39 @@
+#!/bin/sh
+# relayd pre-commit guardrails.
+#   1. whitespace / conflict-marker check on staged content
+#   2. secret scan of the staged diff (fail-closed)
+#
+# Install once per clone:  git config core.hooksPath .githooks
+# Never bypass with --no-verify (see AGENTS.md).
+set -eu
+
+# 1. Whitespace errors and conflict markers in staged content.
+git diff --cached --check
+
+# 2. Secret scan (staged diff only; fast). Prefers a local gitleaks binary,
+#    then the repo-local .tools/gitleaks, then a digest-pinned Docker image.
+run_gitleaks() {
+	if command -v gitleaks >/dev/null 2>&1; then
+		gitleaks git --staged .
+	elif [ -f .tools/gitleaks.exe ]; then
+		.tools/gitleaks.exe git --staged .
+	elif [ -x .tools/gitleaks ]; then
+		.tools/gitleaks git --staged .
+	elif command -v docker >/dev/null 2>&1; then
+		docker run --rm -v "$(pwd):/repo" -w /repo \
+			zricethezav/gitleaks@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb \
+			git --staged .
+	else
+		echo "pre-commit: no secret scanner available (gitleaks, .tools/gitleaks, or docker)." >&2
+		echo "Install gitleaks: https://github.com/gitleaks/gitleaks#installing" >&2
+		return 1
+	fi
+}
+
+if ! run_gitleaks; then
+	echo "" >&2
+	echo "pre-commit: SECRET SCAN FAILED — do not commit secrets." >&2
+	echo "For deliberate test fixtures only, mark the line with 'gitleaks:allow'" >&2
+	echo "or extend .gitleaks.toml with a reviewed allowlist entry." >&2
+	exit 1
+fi
