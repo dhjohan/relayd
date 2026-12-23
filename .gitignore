@@ -1,0 +1,70 @@
+# --- Secrets & local environment -------------------------------------------
+.env
+.env*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+
+# --- Local agent / MCP configs (may contain tokens) -------------------------
+.mcp.json
+.claude/settings.local.json
+.claude/*.local.json
+.cursor/mcp.json
+.vscode/mcp.json
+.opencode/auth.json
+AGENTS.local.md
+
+# --- Go build & test output -------------------------------------------------
+/bin/
+/build/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+*.prof
+
+# --- Locally verified dev tools (see AGENTS.md) -----------------------------
+/.tools/
+
+# --- IDE / editor ------------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# --- OS ----------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Logs & runtime ----------------------------------------------------------
+*.log
+logs/
+tmp/
+*.pid
+
+# --- Local databases & dumps -------------------------------------------------
+*.db
+*.sqlite
+*.sqlite3
+pgdata/
+*.dump
+*.sql.gz
+
+# --- Tooling caches / local reports ------------------------------------------
+.golangci-lint-cache/
+.k6/
+gitleaks-report.*
+
+# --- Compose overrides ---------------------------------------------------------
+docker-compose.override.yml
+compose.override.yml

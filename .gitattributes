@@ -1,0 +1,26 @@
+# Normalize text files to LF in the repository (the developer machine runs
+# core.autocrlf=true on Windows, so this keeps the tree deterministic).
+* text=auto eol=lf
+
+# Shell hooks and Makefiles must stay LF everywhere: they are executed.
+.githooks/* text eol=lf
+*.sh text eol=lf
+Makefile text eol=lf
+
+# Windows-only scripts keep CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary assets are never normalized.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.mp4 binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.woff2 binary
