@@ -1,0 +1,39 @@
+# Dependabot configuration.
+# Schema: https://json.schemastore.org/dependabot-2.0.json
+#
+# Policy (see AGENTS.md):
+#   - version updates carry a 7-day cooldown so day-one broken/malicious
+#     releases do not land immediately; security updates are NOT delayed.
+#   - GitHub Actions are pinned by SHA in workflows; Dependabot understands
+#     SHA pins and updates the SHA + version comment together.
+version: 2
+
+updates:
+  # GitHub Actions used in .github/workflows/
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "ci"
+
+  # Go modules. This entry activates when go.mod lands (bootstrap PR);
+  # keeping it here means dependency updates are automated from day one.
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore"
+    groups:
+      # Batch low-risk updates; major upgrades stay individual PRs.
+      go-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

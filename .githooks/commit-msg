@@ -1,0 +1,24 @@
+#!/bin/sh
+# Enforce Conventional Commits (see AGENTS.md "Git & PR rules").
+#
+# Install once per clone:  git config core.hooksPath .githooks
+# Never bypass with --no-verify.
+set -eu
+
+msg_file="$1"
+subject=$(head -n 1 "$msg_file" | tr -d '\r')
+
+# Merge/revert/fixup/squash commits are exempt.
+case "$subject" in
+	Merge* | merge* | Revert* | revert* | fixup\!* | squash\!* | Amend*) exit 0 ;;
+esac
+
+pattern='^(feat|fix|chore|ci|docs|sec|test|refactor|perf|build|style|revert)(\([a-z0-9][a-z0-9._/-]*\))?!?: [a-z].*$'
+
+if ! printf '%s\n' "$subject" | grep -Eq "$pattern"; then
+	echo "commit-msg: rejected. Subject must follow Conventional Commits:" >&2
+	echo "  <type>[(scope)][!]: <subject starting lowercase>" >&2
+	echo "  types: feat fix chore ci docs sec test refactor perf build style revert" >&2
+	echo "  example: sec: pin gitleaks and add pre-commit hook" >&2
+	exit 1
+fi

@@ -1,0 +1,62 @@
+# relayd CI.
+#
+# Hardening rules for this file (enforced by review, see AGENTS.md):
+#   - top-level permissions: contents: read (least privilege; elevate per job
+#     only when strictly required)
+#   - every third-party action pinned to a full 40-char commit SHA with the
+#     version in a trailing comment; never mutable tags like @v7
+#   - never use pull_request_target with untrusted PR checkouts
+#   - code-quality jobs (golangci-lint, go vet, go test -race, govulncheck)
+#     are added by the bootstrap PR together with go.mod; this file must not
+#     reference targets that do not exist yet.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Keep least privilege: commenting needs pull-requests: write and
+          # artifact upload needs actions: write. Findings still fail the job
+          # and print to the log; enable these only if ever required.
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+          # Pin the scanner version independently of the action's default.
+          GITLEAKS_VERSION: "8.30.1"
+
+  workflows:
+    name: Workflow lint (actionlint)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint GitHub Actions workflows
+        # Image pinned by digest (docker hub manifest for rhysd/actionlint:1.7.12).
+        # ENTRYPOINT is actionlint itself; it also runs shellcheck on run: steps.
+        run: |
+          docker run --rm \
+            -v "$PWD:/check" -w /check \
+            rhysd/actionlint@sha256:9d36088643581e728c969f35141f88139fec77280b2be23c1f66f8e40e1025e7

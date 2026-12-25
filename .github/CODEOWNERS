@@ -1,0 +1,5 @@
+# Single-maintainer repository: every PR requires owner review.
+# Add scoped owners here as the team grows, e.g.:
+#   /migrations/  @dhjohan
+#   /internal/sender/  @dhjohan
+* @dhjohan

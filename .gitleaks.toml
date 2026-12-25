@@ -1,0 +1,16 @@
+# relayd secret-scanning configuration.
+# Extends the gitleaks default ruleset; project-specific rules/allowlists go here.
+# Schema & docs: https://github.com/gitleaks/gitleaks#configuration
+#
+# Policy: keep allowlists empty unless a false positive is proven and reviewed.
+# Never allowlist a real secret — rotate it instead, then scrub history.
+
+title = "relayd secret scanning"
+
+[extend]
+useDefault = true
+
+# Example (do not uncomment without a reviewed justification):
+# [[allowlists]]
+# description = "localhost dev placeholders in .env.example only"
+# paths = ['''^\.env\.example$''']
