@@ -5,13 +5,15 @@
 # Dev tools (golangci-lint, govulncheck) are pinned in go.mod via the `tool`
 # directive and invoked with `go tool`, so their versions travel with the repo.
 #
-# Requires: Go 1.27+ (for `go tool`). A C compiler is required only for the
-# race detector (`go test -race`); Linux CI ships one, Windows needs MinGW-w64.
+# Requires: the Go toolchain named in go.mod (GOTOOLCHAIN=auto fetches it;
+# the `tool` directive itself needs Go 1.24+). A C compiler is required only
+# for the race detector (`go test -race`); Linux CI ships one, Windows needs
+# MinGW-w64.
 
 GO ?= go
 BIN := bin
 
-.PHONY: all build hooks lint vet test audit verify
+.PHONY: all build hooks lint vet test test-integration audit verify
 
 all: verify
 
@@ -34,6 +36,12 @@ vet:
 ## test: unit tests with the race detector (needs CGO_ENABLED=1 + a C compiler)
 test:
 	$(GO) test -race ./...
+
+## test-integration: integration tests against a real Postgres. Requires
+## RELAYD_DATABASE_URL (start one with `docker compose up -d`). The suite is
+## behind the `integration` build tag, so `make test` never touches it.
+test-integration:
+	$(GO) test -race -tags=integration ./...
 
 ## audit: reachable-dependency vulnerability scan (govulncheck)
 audit:
