@@ -19,9 +19,14 @@ graceful shutdown, `/healthz` + `/readyz`) and the **database layer**:
 goose migrations applied at startup (embedded `migrations/`, serialized
 across replicas with a Postgres session advisory lock), a `pgxpool`
 connection pool, and a `/readyz` that pings the pool when `RELAYD_DATABASE_URL`
-is set (unset = health endpoints only, for now). The **worker pool, fair
-`SKIP LOCKED` claim, and lease reaper have not landed yet** — they come in
-later steps. Verify the current tree before assuming anything.
+is set (unset = health endpoints only, for now). The **webhook signing
+primitives** exist too: `internal/crypto` (AES-256-GCM envelope bound to the
+endpoint id, Standard Webhooks `v1` signer) and the public
+`pkg/webhookverify`; neither is wired into a handler yet, and
+`RELAYD_MASTER_KEY` is optional until the control-plane API stores endpoints.
+The **worker pool, fair `SKIP LOCKED` claim, and lease reaper have not landed
+yet** — they come in later steps. Verify the current tree before assuming
+anything.
 
 ## Repository checks (runnable today)
 
