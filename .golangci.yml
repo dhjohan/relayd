@@ -1,0 +1,23 @@
+# golangci-lint v2 configuration. Schema: version "2".
+# Reference: https://golangci-lint.run/docs/configuration/file/
+#
+# Policy: keep the default ("standard") set and add only high-signal linters.
+# `exhaustive` is enabled in a later step, alongside the first enum-typed
+# domain (delivery states), so it has real switches to check.
+version: "2"
+
+linters:
+  # "standard" = errcheck, govet, ineffassign, staticcheck, unused.
+  default: standard
+  enable:
+    - bodyclose # unclosed HTTP response bodies (matters for the webhook sender)
+    - gosec     # security hot spots: weak crypto, SSRF-adjacent patterns, etc.
+
+formatters:
+  enable:
+    - gofmt
+
+run:
+  timeout: 5m
+  # Refuse to mutate go.mod/go.sum during analysis; CI stays deterministic.
+  modules-download-mode: readonly
