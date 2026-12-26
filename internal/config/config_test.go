@@ -10,7 +10,13 @@ import (
 
 // envKeys are the environment variables Load reads. Every test starts from a
 // hermetic baseline by unsetting all of them, then sets only what it needs.
-var envKeys = []string{"RELAYD_MODE", "RELAYD_LOG_LEVEL", "RELAYD_HTTP_ADDR"}
+var envKeys = []string{
+	"RELAYD_MODE",
+	"RELAYD_LOG_LEVEL",
+	"RELAYD_HTTP_ADDR",
+	"RELAYD_DATABASE_URL",
+	"RELAYD_DB_MAX_CONNS",
+}
 
 // unsetEnv removes the given variables for the duration of the test and
 // restores any that previously existed. t.Setenv cannot unset, so this helper
@@ -40,6 +46,12 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.HTTPAddr != ":8080" {
 		t.Errorf("HTTPAddr = %q, want %q", cfg.HTTPAddr, ":8080")
+	}
+	if cfg.DatabaseURL != "" {
+		t.Errorf("DatabaseURL = %q, want empty (no database configured)", cfg.DatabaseURL)
+	}
+	if cfg.DBMaxConns != 4 {
+		t.Errorf("DBMaxConns = %d, want %d", cfg.DBMaxConns, 4)
 	}
 }
 
@@ -142,5 +154,66 @@ func TestLoadRejectsExplicitlyEmptyMode(t *testing.T) {
 	_, err := config.Load("")
 	if err == nil {
 		t.Fatal("Load() with explicit-empty mode: expected error, got nil")
+	}
+}
+
+func TestLoadDatabaseURL(t *testing.T) {
+	// Credential-free DSN on purpose: this test verifies pass-through, not
+	// auth, and hardcoded credentials in source are a gosec finding (G101).
+	const dsn = "postgres://localhost:5432/relayd?sslmode=disable"
+	unsetEnv(t, envKeys...)
+	t.Setenv("RELAYD_DATABASE_URL", dsn)
+
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatalf("Load(): unexpected error: %v", err)
+	}
+	if cfg.DatabaseURL != dsn {
+		t.Errorf("DatabaseURL = %q, want the configured DSN", cfg.DatabaseURL)
+	}
+}
+
+func TestLoadRejectsExplicitlyEmptyDatabaseURL(t *testing.T) {
+	// An explicitly-set-but-empty DSN is a mistake (e.g. a truncated .env),
+	// not a silent request to run without a database.
+	unsetEnv(t, envKeys...)
+	t.Setenv("RELAYD_DATABASE_URL", "")
+
+	_, err := config.Load("")
+	if err == nil {
+		t.Fatal("Load() with explicit-empty RELAYD_DATABASE_URL: expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "RELAYD_DATABASE_URL") {
+		t.Errorf("error %q should mention RELAYD_DATABASE_URL", err)
+	}
+}
+
+func TestLoadDBMaxConns(t *testing.T) {
+	unsetEnv(t, envKeys...)
+	t.Setenv("RELAYD_DB_MAX_CONNS", "16")
+
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatalf("Load(): unexpected error: %v", err)
+	}
+	if cfg.DBMaxConns != 16 {
+		t.Errorf("DBMaxConns = %d, want %d", cfg.DBMaxConns, 16)
+	}
+}
+
+func TestLoadRejectsInvalidDBMaxConns(t *testing.T) {
+	for _, value := range []string{"", "0", "-3", "not-a-number"} {
+		t.Run("value="+value, func(t *testing.T) {
+			unsetEnv(t, envKeys...)
+			t.Setenv("RELAYD_DB_MAX_CONNS", value)
+
+			_, err := config.Load("")
+			if err == nil {
+				t.Fatalf("Load() with RELAYD_DB_MAX_CONNS=%q: expected error, got nil", value)
+			}
+			if !strings.Contains(err.Error(), "RELAYD_DB_MAX_CONNS") {
+				t.Errorf("error %q should mention RELAYD_DB_MAX_CONNS", err)
+			}
+		})
 	}
 }
