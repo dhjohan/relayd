@@ -1,19 +1,21 @@
 -- +goose Up
 
 -- Initial schema: tenants own endpoints and events; an event fans out into
--- one delivery per endpoint; each delivery is retried and audited through
--- delivery_attempts. Queue state (deliveries.status) transitions happen only
--- via SQL in internal/store (AGENTS.md).
+-- one delivery per subscribed endpoint; each delivery is retried and audited
+-- through delivery_attempts. Queue state (deliveries.status) transitions
+-- happen only via SQL in internal/store (AGENTS.md).
 --
--- updated_at columns carry no triggers: the store sets them explicitly in
--- the same statement that changes the row, keeping every transition visible
--- in one place.
+-- deliveries carries the four partial indexes the claim, lease-reaper, and
+-- DLQ queries read; keeping them partial is what makes claiming fast with
+-- millions of delivered rows.
 
 CREATE TABLE tenants (
-    id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    name       text NOT NULL CHECK (name <> ''),
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
+    id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    name         text NOT NULL CHECK (name <> ''),
+    -- SHA-256 hex of the tenant's API key; the plaintext key is shown once
+    -- at creation and never stored (API auth, a later step).
+    api_key_hash text NOT NULL UNIQUE CHECK (api_key_hash ~ '^[0-9a-f]{64}$'),
+    created_at   timestamptz NOT NULL DEFAULT now()
 );
 
 -- Endpoints are webhook targets owned by a tenant. They are soft-deleted
@@ -24,21 +26,32 @@ CREATE TABLE endpoints (
     tenant_id  uuid NOT NULL REFERENCES tenants (id),
     url        text NOT NULL
         CHECK (url ~ '^https?://' AND octet_length(url) <= 2048),
-    description text NOT NULL DEFAULT '',
-    -- AES-256-GCM envelope of the signing secret (internal/crypto, later
+    -- AES-256-GCM envelope of the signing secret (internal/crypto, a later
     -- step). The AAD binds the ciphertext to this endpoint's id, so a row
     -- cannot be swapped under another's secret.
-    signing_secret_enc bytea NOT NULL,
-    disabled  boolean NOT NULL DEFAULT false,
-    -- Shared circuit breaker state (later step). half_open_until leases the
-    -- half-open probe window; NULL unless circuit_state = 'half_open'.
+    secret_enc bytea NOT NULL,
+    -- Dual-secret rotation: while prev_secret_expires_at > now(), senders
+    -- emit both signatures (Standard Webhooks allows multiple v1 tokens),
+    -- so receivers can adopt a new secret without a downtime window.
+    prev_secret_enc        bytea,
+    prev_secret_expires_at timestamptz,
+    -- Subscription filter: an empty array means "all event types"; the
+    -- fan-out matches with ($2 = ANY(event_types) OR cardinality(...) = 0).
+    event_types text[] NOT NULL DEFAULT '{}',
+    -- Fair-claim cap: at most this many deliveries per endpoint in flight
+    -- (the claim query, a later step, partitions by endpoint against it).
+    max_concurrency integer NOT NULL DEFAULT 5 CHECK (max_concurrency >= 1),
+    enabled boolean NOT NULL DEFAULT true,
+    -- Shared circuit breaker (a later step). circuit_open_until bounds the
+    -- open window; half_open_until leases the probe window — a time-bounded
+    -- probe cannot wedge the way an in-flight flag would if its worker dies.
+    -- Both are NULL unless the matching state is active.
     circuit_state text NOT NULL DEFAULT 'closed'
         CHECK (circuit_state IN ('closed', 'open', 'half_open')),
-    circuit_opened_at timestamptz,
-    half_open_until   timestamptz,
+    circuit_open_until timestamptz,
+    half_open_until    timestamptz,
     consecutive_failures integer NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
     created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now(),
     deleted_at timestamptz
 );
 
@@ -46,33 +59,26 @@ CREATE TABLE endpoints (
 CREATE INDEX endpoints_tenant_idx ON endpoints (tenant_id, created_at)
     WHERE deleted_at IS NULL;
 
--- Half-open probe scan: only rows whose circuit is mid-probe are visited.
-CREATE INDEX endpoints_half_open_idx ON endpoints (half_open_until)
-    WHERE circuit_state = 'half_open';
-
 -- Events are ingested payloads. Idempotency is per tenant: replaying the
 -- same (tenant_id, idempotency_key) with the same payload_hash returns the
--- original event (200); a different hash is a conflict (409). The API
--- enforces that policy in a later step; the unique index is its backstop.
+-- original event; a different hash is a conflict (the API enforces that
+-- policy in a later step; the unique index is its backstop). The 256 KiB
+-- body cap is enforced at the API layer (http.MaxBytesReader), not here.
 CREATE TABLE events (
     id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id       uuid NOT NULL REFERENCES tenants (id),
     event_type      text NOT NULL CHECK (event_type <> ''),
-    -- Raw request-body bytes: Standard Webhooks signs the exact bytes
-    -- received, and jsonb would normalise them. Capped at the API body
-    -- limit (256 KiB) so the queue cannot be flooded with giant payloads.
-    payload         bytea NOT NULL CHECK (octet_length(payload) <= 262144),
-    -- SHA-256 hex of raw bytes + event_type, for the conflict check above.
+    payload         jsonb NOT NULL,
+    -- SHA-256 hex of the raw request body at ingest, for the conflict
+    -- check above.
     payload_hash    text NOT NULL CHECK (payload_hash ~ '^[0-9a-f]{64}$'),
     idempotency_key text NOT NULL CHECK (idempotency_key <> ''),
     created_at      timestamptz NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, idempotency_key)
 );
 
-CREATE INDEX events_tenant_created_idx ON events (tenant_id, created_at);
-
 -- Deliveries are the queue: one row per (event, endpoint), claimed by
--- workers with FOR UPDATE SKIP LOCKED (later step). webhook_id is stable
+-- workers with FOR UPDATE SKIP LOCKED (a later step). webhook_id is stable
 -- per delivery — not per attempt — so receivers can dedupe retries against
 -- the Standard Webhooks webhook-id header.
 CREATE TABLE deliveries (
@@ -83,49 +89,61 @@ CREATE TABLE deliveries (
     webhook_id      text NOT NULL UNIQUE,
     status          text NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending', 'processing', 'delivered', 'dead_letter')),
-    attempt_num     integer NOT NULL DEFAULT 0 CHECK (attempt_num >= 0),
-    max_attempts    integer NOT NULL DEFAULT 10 CHECK (max_attempts >= 1),
+    attempt_count   integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    max_attempts    integer NOT NULL DEFAULT 8 CHECK (max_attempts >= 1),
     next_attempt_at timestamptz NOT NULL DEFAULT now(),
     -- Lease fields: locked_by is the claiming worker's identity; lease_until
     -- bounds how long the claim survives a crashed worker (the reaper, a
     -- later step, reclaims expired leases).
     locked_by text,
     lease_until timestamptz,
-    last_error  text NOT NULL DEFAULT '',
+    -- False for a first attempt; the fair-claim query orders retries after
+    -- fresh work (is_retry ASC) so one endpoint's backlog cannot starve it.
+    is_retry boolean NOT NULL DEFAULT false,
+    -- Status of the most recent HTTP response, for telemetry (NULL until a
+    -- response exists).
+    last_http_status integer CHECK (last_http_status BETWEEN 100 AND 599),
     created_at  timestamptz NOT NULL DEFAULT now(),
-    updated_at  timestamptz NOT NULL DEFAULT now(),
     delivered_at timestamptz,
     UNIQUE (event_id, endpoint_id)
 );
 
--- Queue claim scan: pending deliveries in due order (the SKIP LOCKED query
--- reads exactly this partial index).
-CREATE INDEX deliveries_claim_idx ON deliveries (next_attempt_at)
+-- The four partial indexes the queue depends on: claim scan (pending, due
+-- order), lease reaper (expired leases), per-endpoint in-flight counting
+-- (fair claiming), and DLQ browsing (newest first).
+CREATE INDEX idx_deliveries_pending
+    ON deliveries (next_attempt_at, endpoint_id)
     WHERE status = 'pending';
 
--- Lease reaper scan: processing rows whose lease has expired.
-CREATE INDEX deliveries_lease_idx ON deliveries (lease_until)
+CREATE INDEX idx_deliveries_processing_lease
+    ON deliveries (lease_until)
     WHERE status = 'processing';
 
--- Dead-letter / replay surface (later step): recently dead-lettered first.
-CREATE INDEX deliveries_dead_letter_idx ON deliveries (updated_at)
+CREATE INDEX idx_deliveries_endpoint_inflight
+    ON deliveries (endpoint_id)
+    WHERE status = 'processing';
+
+CREATE INDEX idx_deliveries_dlq
+    ON deliveries (tenant_id, endpoint_id, created_at DESC)
     WHERE status = 'dead_letter';
 
 -- FK indexes: Postgres does not index referencing columns automatically.
-CREATE INDEX deliveries_event_idx ON deliveries (event_id);
-CREATE INDEX deliveries_endpoint_idx ON deliveries (endpoint_id, created_at);
+-- The event_id FK is covered by UNIQUE (event_id, endpoint_id) above, so it
+-- needs no index of its own.
+CREATE INDEX deliveries_tenant_idx ON deliveries (tenant_id);
+CREATE INDEX deliveries_endpoint_idx ON deliveries (endpoint_id);
 
 -- Immutable audit of every send attempt; one row per (delivery, attempt).
 CREATE TABLE delivery_attempts (
-    id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    delivery_id     uuid NOT NULL REFERENCES deliveries (id),
-    attempt_num     integer NOT NULL CHECK (attempt_num >= 1),
-    requested_at    timestamptz NOT NULL DEFAULT now(),
+    id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    delivery_id      uuid NOT NULL REFERENCES deliveries (id),
+    attempt_num      integer NOT NULL CHECK (attempt_num >= 1),
     -- NULL when the attempt failed before a response existed.
-    response_status integer CHECK (response_status BETWEEN 100 AND 599),
-    response_body   text NOT NULL DEFAULT '',
-    error           text NOT NULL DEFAULT '',
-    duration_ms     integer CHECK (duration_ms >= 0),
+    http_status      integer CHECK (http_status BETWEEN 100 AND 599),
+    error_code       text NOT NULL DEFAULT '',
+    response_snippet text NOT NULL DEFAULT '',
+    latency_ms       integer CHECK (latency_ms >= 0),
+    attempted_at     timestamptz NOT NULL DEFAULT now(),
     UNIQUE (delivery_id, attempt_num)
 );
 

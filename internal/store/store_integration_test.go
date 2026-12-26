@@ -205,6 +205,11 @@ func TestOpenPoolAndReadiness(t *testing.T) {
 	}
 }
 
+// fixtureAPIKeyHash is a SHA-256-hex-shaped value the fixture tenant is
+// inserted with; the uniqueness case reuses it to prove the UNIQUE
+// constraint fires on a second tenant with the same hash.
+var fixtureAPIKeyHash = strings.Repeat("d", 64)
+
 // fixture is a fully-linked row set: tenant → endpoint + event → delivery.
 type fixture struct {
 	tenantID   string
@@ -227,13 +232,14 @@ func insertFixture(t *testing.T) fixture {
 	f := fixture{webhookID: "msg_fixture_" + t.Name()}
 
 	err = sqlDB.QueryRowContext(ctx,
-		"INSERT INTO tenants (name) VALUES ($1) RETURNING id", "acme").Scan(&f.tenantID)
+		"INSERT INTO tenants (name, api_key_hash) VALUES ($1, $2) RETURNING id",
+		"acme", fixtureAPIKeyHash).Scan(&f.tenantID)
 	if err != nil {
 		t.Fatalf("insert tenant: %v", err)
 	}
 
 	err = sqlDB.QueryRowContext(ctx, `
-		INSERT INTO endpoints (tenant_id, url, signing_secret_enc)
+		INSERT INTO endpoints (tenant_id, url, secret_enc)
 		VALUES ($1, 'https://example.com/hook', '\x00010203')
 		RETURNING id`, f.tenantID).Scan(&f.endpointID)
 	if err != nil {
@@ -242,7 +248,7 @@ func insertFixture(t *testing.T) fixture {
 
 	err = sqlDB.QueryRowContext(ctx, `
 		INSERT INTO events (tenant_id, event_type, payload, payload_hash, idempotency_key)
-		VALUES ($1, 'order.created', '\x00', repeat('a', 64), 'key-1')
+		VALUES ($1, 'order.created', '{"order_id": "ord_1", "amount": 4200}', repeat('a', 64), 'key-1')
 		RETURNING id`, f.tenantID).Scan(&f.eventID)
 	if err != nil {
 		t.Fatalf("insert event: %v", err)
@@ -309,18 +315,15 @@ func TestSchemaEnforcesInvariants(t *testing.T) {
 			wantCode: "23514",
 		},
 		{
-			name: "event payload is capped at 256 KiB",
-			query: `INSERT INTO events (tenant_id, event_type, payload, payload_hash, idempotency_key)
-			          VALUES ($1, 'big', $2, repeat('a', 64), 'key-big')`,
-			// []byte, not string: pgx's bytea encoding of a Go string is
-			// ambiguous, of []byte it is not. 262145 bytes > the 262144 cap.
-			args:     []any{f.tenantID, []byte(strings.Repeat("x", 262145))},
-			wantCode: "23514",
+			name: "api key hash is globally unique",
+			query: `INSERT INTO tenants (name, api_key_hash) VALUES ($1, $2)`,
+			args:     []any{"other", fixtureAPIKeyHash},
+			wantCode: "23505",
 		},
 		{
 			name: "event idempotency key is unique per tenant",
 			query: `INSERT INTO events (tenant_id, event_type, payload, payload_hash, idempotency_key)
-			          VALUES ($1, 'order.created', '\x00', repeat('a', 64), 'key-1')`,
+			          VALUES ($1, 'order.created', '{"order_id": "ord_1", "amount": 4300}', repeat('a', 64), 'key-1')`,
 			args:     []any{f.tenantID},
 			wantCode: "23505",
 		},
@@ -332,7 +335,7 @@ func TestSchemaEnforcesInvariants(t *testing.T) {
 		},
 		{
 			name: "endpoint URL must be http(s)",
-			query: `INSERT INTO endpoints (tenant_id, url, signing_secret_enc)
+			query: `INSERT INTO endpoints (tenant_id, url, secret_enc)
 			          VALUES ($1, 'ftp://example.com', '\x00')`,
 			args:     []any{f.tenantID},
 			wantCode: "23514",
@@ -359,9 +362,9 @@ func TestSchemaEnforcesInvariants(t *testing.T) {
 }
 
 func TestQueueIndexesExist(t *testing.T) {
-	// The claim/reaper/DLQ queries depend on these partial indexes; assert
-	// they ship with the schema so a future migration cannot drop them
-	// silently.
+	// The claim/reaper/DLQ queries depend on the four partial indexes and
+	// the joins on the FK indexes; assert they ship with the schema so a
+	// future migration cannot drop them silently.
 	setupSchema(t)
 	ctx := context.Background()
 
@@ -390,13 +393,13 @@ func TestQueueIndexesExist(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"deliveries_claim_idx",
-		"deliveries_lease_idx",
-		"deliveries_dead_letter_idx",
-		"deliveries_event_idx",
+		"idx_deliveries_pending",
+		"idx_deliveries_processing_lease",
+		"idx_deliveries_endpoint_inflight",
+		"idx_deliveries_dlq",
+		"deliveries_tenant_idx",
 		"deliveries_endpoint_idx",
 		"endpoints_tenant_idx",
-		"endpoints_half_open_idx",
 	} {
 		if !indexes[want] {
 			t.Errorf("index %q missing (have: %v)", want, indexes)
@@ -413,7 +416,7 @@ func newAuxEvent(t *testing.T, sqlDB *sql.DB, ctx context.Context) string {
 		INSERT INTO events (tenant_id, event_type, payload, payload_hash, idempotency_key)
 		VALUES (
 			(SELECT id FROM tenants LIMIT 1),
-			'aux.event', '\x00', repeat('b', 64), 'aux-' || gen_random_uuid()::text
+			'aux.event', '{}', repeat('b', 64), 'aux-' || gen_random_uuid()::text
 		) RETURNING id`).Scan(&id)
 	if err != nil {
 		t.Fatalf("aux event insert: %v", err)
@@ -426,7 +429,7 @@ func newEndpoint(t *testing.T, sqlDB *sql.DB, ctx context.Context, tenantID stri
 	t.Helper()
 	var id string
 	err := sqlDB.QueryRowContext(ctx, `
-		INSERT INTO endpoints (tenant_id, url, signing_secret_enc)
+		INSERT INTO endpoints (tenant_id, url, secret_enc)
 		VALUES ($1, 'https://aux.example.com/hook', '\x00')
 		RETURNING id`, tenantID).Scan(&id)
 	if err != nil {
