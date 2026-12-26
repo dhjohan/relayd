@@ -75,6 +75,9 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      - name: go vet (integration build tag)
+        run: go vet -tags=integration ./...
+
       - name: go test -race
         run: go test -race ./...
 
@@ -96,3 +99,37 @@ jobs:
 
       - name: govulncheck (version pinned in go.mod)
         run: go tool govulncheck ./...
+
+  integration:
+    name: Integration tests (Postgres)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: relayd
+          POSTGRES_PASSWORD: relayd
+          POSTGRES_DB: relayd
+        ports:
+          - 5432:5432
+        # Block the job until Postgres is actually accepting connections;
+        # the store tests fail loudly otherwise (no silent skips).
+        options: >-
+          --health-cmd "pg_isready -U relayd -d relayd"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      RELAYD_DATABASE_URL: postgres://relayd:relayd@localhost:5432/relayd?sslmode=disable
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Integration tests (real Postgres)
+        run: go test -race -tags=integration -count=1 ./...
