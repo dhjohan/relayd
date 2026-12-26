@@ -1,0 +1,29 @@
+# Local Postgres for relayd integration tests and development.
+#
+# Usage:
+#   docker compose up -d          # start Postgres
+#   make test-integration         # run the integration suite against it
+#   docker compose down -v        # stop and wipe the volume
+#
+# The DSN below matches .env.example (RELAYD_DATABASE_URL). Credentials are
+# throwaway local defaults — this file is never used in a real deployment.
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: relayd-postgres
+    environment:
+      POSTGRES_USER: relayd
+      POSTGRES_PASSWORD: relayd
+      POSTGRES_DB: relayd
+    ports:
+      - "5432:5432"
+    volumes:
+      - relayd_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relayd -d relayd"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  relayd_pgdata:
