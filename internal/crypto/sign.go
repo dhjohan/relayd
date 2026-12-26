@@ -43,10 +43,14 @@ var (
 	// ErrInvalidSignInput means the caller handed signing input the spec
 	// forbids, such as a webhook id containing a full stop.
 	ErrInvalidSignInput = errors.New("crypto: invalid signature input")
+
+	// ErrNotInitialized means a zero-value Signer or Envelope was used instead
+	// of NewSigner or NewEnvelope. A valid signer key is never empty.
+	ErrNotInitialized = errors.New("crypto: not initialized")
 )
 
 // Signer produces Standard Webhooks v1 signatures for one endpoint secret.
-// It is safe for concurrent use.
+// It is safe for concurrent use. The zero value is not usable; use NewSigner.
 type Signer struct {
 	key []byte
 }
@@ -84,6 +88,9 @@ func GenerateSecret() (string, error) {
 // The payload must be the exact bytes that go on the wire: any re-serialization
 // changes the signature.
 func (s *Signer) Signature(webhookID string, timestamp time.Time, payload []byte) (string, error) {
+	if len(s.key) == 0 {
+		return "", ErrNotInitialized
+	}
 	// A full stop is the field separator the receiver splits on, so an id
 	// containing one could shift field boundaries (the spec forbids it too).
 	if webhookID == "" || strings.Contains(webhookID, ".") {

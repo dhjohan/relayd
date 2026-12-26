@@ -258,3 +258,11 @@ func TestNewRejectsInvalidSecrets(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifierZeroValueRejected(t *testing.T) {
+	var verifier webhookverify.Verifier
+	err := verifier.Verify(testWebhookID, strconv.FormatInt(testTimestamp, 10), expectedSignature, []byte(testPayload))
+	if !errors.Is(err, webhookverify.ErrNotInitialized) {
+		t.Errorf("zero-value Verify: err = %v, want ErrNotInitialized", err)
+	}
+}

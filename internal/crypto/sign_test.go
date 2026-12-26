@@ -94,6 +94,13 @@ func TestSignatureRejectsInvalidWebhookID(t *testing.T) {
 	}
 }
 
+func TestSignerZeroValueRejected(t *testing.T) {
+	var signer crypto.Signer
+	if _, err := signer.Signature(testWebhookID, time.Unix(testTimestamp, 0), []byte(testPayload)); !errors.Is(err, crypto.ErrNotInitialized) {
+		t.Errorf("zero-value Signature: err = %v, want ErrNotInitialized", err)
+	}
+}
+
 func TestSignatureHeaderJoinsTokens(t *testing.T) {
 	got := crypto.SignatureHeader("v1,current", "v1,previous")
 	if got != "v1,current v1,previous" {

@@ -152,6 +152,16 @@ func TestNewEnvelopeRejectsWrongKeySize(t *testing.T) {
 	}
 }
 
+func TestEnvelopeZeroValueRejected(t *testing.T) {
+	var env crypto.Envelope
+	if _, err := env.Seal([]byte("secret"), []byte("ep_a")); !errors.Is(err, crypto.ErrNotInitialized) {
+		t.Errorf("zero-value Seal: err = %v, want ErrNotInitialized", err)
+	}
+	if _, err := env.Open(nil, []byte("ep_a")); !errors.Is(err, crypto.ErrNotInitialized) {
+		t.Errorf("zero-value Open: err = %v, want ErrNotInitialized", err)
+	}
+}
+
 func TestParseMasterKey(t *testing.T) {
 	valid := base64.StdEncoding.EncodeToString(keyOf(0x33))
 
