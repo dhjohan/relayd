@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"encoding/base64"
 	"os"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ var envKeys = []string{
 	"RELAYD_HTTP_ADDR",
 	"RELAYD_DATABASE_URL",
 	"RELAYD_DB_MAX_CONNS",
+	"RELAYD_MASTER_KEY",
 }
 
 // unsetEnv removes the given variables for the duration of the test and
@@ -215,5 +217,59 @@ func TestLoadRejectsInvalidDBMaxConns(t *testing.T) {
 				t.Errorf("error %q should mention RELAYD_DB_MAX_CONNS", err)
 			}
 		})
+	}
+}
+
+func TestLoadMasterKey(t *testing.T) {
+	unsetEnv(t, envKeys...)
+	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	t.Setenv("RELAYD_MASTER_KEY", key)
+
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatalf("Load() with a valid master key: unexpected error: %v", err)
+	}
+	if cfg.MasterKey != key {
+		t.Error("MasterKey was not carried through from the environment")
+	}
+}
+
+func TestLoadRejectsMalformedMasterKey(t *testing.T) {
+	cases := map[string]string{
+		"not base64":   "definitely not base64!",
+		"wrong length": base64.StdEncoding.EncodeToString(make([]byte, 16)),
+	}
+	for name, value := range cases {
+		t.Run(name, func(t *testing.T) {
+			unsetEnv(t, envKeys...)
+			t.Setenv("RELAYD_MASTER_KEY", value)
+
+			_, err := config.Load("")
+			if err == nil {
+				t.Fatalf("Load() with master key case %q: expected error, got nil", name)
+			}
+			if !strings.Contains(err.Error(), "RELAYD_MASTER_KEY") {
+				t.Errorf("error %q should mention RELAYD_MASTER_KEY", err)
+			}
+			// Configuration values are secrets; a startup error is logged.
+			if strings.Contains(err.Error(), value) {
+				t.Errorf("error %q leaks the configured value", err)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsExplicitlyEmptyMasterKey(t *testing.T) {
+	// An explicitly-set-but-empty key is a mistake, not a request to run
+	// without an envelope; the process must refuse to start.
+	unsetEnv(t, envKeys...)
+	t.Setenv("RELAYD_MASTER_KEY", "")
+
+	_, err := config.Load("")
+	if err == nil {
+		t.Fatal("Load() with explicit-empty RELAYD_MASTER_KEY: expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "RELAYD_MASTER_KEY") {
+		t.Errorf("error %q should mention RELAYD_MASTER_KEY", err)
 	}
 }

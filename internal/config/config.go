@@ -2,8 +2,8 @@
 // environment. Configuration fails fast: an invalid value is a startup error,
 // never a silently ignored default.
 //
-// More fields (worker tuning, crypto master key) land with the steps that
-// consume them; this package stays limited to what actually runs.
+// More fields (worker tuning) land with the steps that consume them; this
+// package stays limited to what actually runs.
 package config
 
 import (
@@ -11,6 +11,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/dhjohan/relayd/internal/crypto"
 )
 
 // Mode selects which relayd surfaces run in one process.
@@ -51,6 +53,13 @@ type Config struct {
 	// DatabaseURL is set; RELAYD_DB_MAX_CONNS unset yields
 	// defaultDBMaxConns.
 	DBMaxConns int32
+
+	// MasterKey is the base64-encoded 32-byte AES-256-GCM key for the secret
+	// envelope. Empty means "not configured": the envelope has no consumer
+	// until the control-plane API lands and makes this required. An
+	// explicitly-set-but-blank value is a startup error, not a request to run
+	// without encryption.
+	MasterKey string
 }
 
 // Load reads configuration from the environment, applies defaults, and
@@ -94,6 +103,14 @@ func Load(modeOverride string) (Config, error) {
 		cfg.DBMaxConns = int32(n)
 	}
 
+	cfg.MasterKey = ""
+	if v, ok := os.LookupEnv("RELAYD_MASTER_KEY"); ok {
+		cfg.MasterKey = strings.TrimSpace(v)
+		if cfg.MasterKey == "" {
+			return Config{}, fmt.Errorf("RELAYD_MASTER_KEY must not be empty")
+		}
+	}
+
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
 	}
@@ -121,6 +138,14 @@ func (c Config) validate() error {
 
 	if c.HTTPAddr == "" {
 		return fmt.Errorf("RELAYD_HTTP_ADDR must not be empty")
+	}
+
+	// Validation lives in crypto so the envelope and the config agree on what
+	// a usable key is. The value never appears in the error.
+	if c.MasterKey != "" {
+		if _, err := crypto.ParseMasterKey(c.MasterKey); err != nil {
+			return fmt.Errorf("RELAYD_MASTER_KEY: %w", err)
+		}
 	}
 	return nil
 }
