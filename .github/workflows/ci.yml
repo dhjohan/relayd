@@ -94,6 +94,18 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # The default golangci-lint run skips files whose build tags don't match
+      # the default build, so check formatting across all tracked Go files
+      # explicitly (this includes *_integration_test.go).
+      - name: gofmt (all tracked Go files, including integration-tagged)
+        run: |
+          unformatted=$(git ls-files '*.go' | xargs gofmt -l)
+          if [ -n "$unformatted" ]; then
+            echo "These Go files are not gofmt-clean:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: golangci-lint (version pinned in go.mod)
         run: go tool golangci-lint run ./...
 
