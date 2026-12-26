@@ -14,11 +14,14 @@ public. Never commit secrets, tokens, private URLs, or local machine paths.
 ## Current state (read before acting)
 
 The Go module exists (`github.com/dhjohan/relayd`, Go 1.27.5 pinned in
-`go.mod`) with a CLI skeleton: `--mode api|worker|all`, JSON `slog` logging,
-graceful shutdown, and `/healthz` + `/readyz`. The **database layer and
-worker pool have not landed yet** — migrations, Postgres (`pgx`), the fair
-`SKIP LOCKED` claim, lease reaper, and the delivery worker come in later
-steps. Verify the current tree before assuming anything.
+`go.mod`) with a CLI skeleton (`--mode api|worker|all`, JSON `slog` logging,
+graceful shutdown, `/healthz` + `/readyz`) and the **database layer**:
+goose migrations applied at startup (embedded `migrations/`, serialized
+across replicas with a Postgres session advisory lock), a `pgxpool`
+connection pool, and a `/readyz` that pings the pool when `RELAYD_DATABASE_URL`
+is set (unset = health endpoints only, for now). The **worker pool, fair
+`SKIP LOCKED` claim, and lease reaper have not landed yet** — they come in
+later steps. Verify the current tree before assuming anything.
 
 ## Repository checks (runnable today)
 
@@ -44,22 +47,27 @@ reproducible with no separate installs.
 - Build: `go build ./cmd/relayd` (or `make build` → `bin/relayd`)
 - Lint: `go tool golangci-lint run ./...` (or `make lint`)
 - Vet: `go vet ./...` (or `make vet`)
-- Tests: `go test -race ./...` (or `make test`)
+- Unit tests: `go test -race ./...` (or `make test`)
+- Integration tests: `make test-integration` →
+  `go test -race -tags=integration ./...` against a real Postgres. Requires
+  `RELAYD_DATABASE_URL` (start one with `docker compose up -d`). The suite is
+  behind the `integration` build tag, so unit runs never touch it.
 - Vulnerability audit: `go tool govulncheck ./...` (or `make audit`)
-- Everything: `make verify`
+- Everything (unit): `make verify`
 
 Windows: the race detector needs cgo, i.e. `CGO_ENABLED=1` and a C compiler
-(MinGW-w64 gcc, e.g. via WinLibs); Linux CI ships one. Integration tests
-(Postgres via Docker Compose) land with the database layer and are not
-available yet.
+(MinGW-w64 gcc, e.g. via WinLibs); Linux CI ships one. Integration tests run
+in CI against a `services: postgres` job; locally they need Docker Desktop
+(or any Postgres) plus the DSN exported.
 
 Do not guess flags or library APIs: verify versions against `go.mod` /
 `go.sum` and official docs before writing code.
 
 ## Architecture & boundaries
 
-- Layout: `cmd/` (binaries), `internal/` (private app code), `pkg/`
-  (public library), `migrations/` (SQL), `loadtest/` (k6), `docs/adr/`.
+- Layout (directories appear as the steps that need them land): `cmd/`
+  (binaries), `internal/` (private app code), `pkg/` (public library),
+  `migrations/` (SQL), `loadtest/` (k6), `docs/adr/`.
 - `internal/` must never be imported from `pkg/` (Go visibility rule).
 - Dev tools declared via the `tool` directive are executed, never linked
   into the binary (e.g. golangci-lint is GPL-3.0). Runtime dependencies
