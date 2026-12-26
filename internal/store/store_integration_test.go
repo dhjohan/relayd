@@ -315,8 +315,8 @@ func TestSchemaEnforcesInvariants(t *testing.T) {
 			wantCode: "23514",
 		},
 		{
-			name: "api key hash is globally unique",
-			query: `INSERT INTO tenants (name, api_key_hash) VALUES ($1, $2)`,
+			name:     "api key hash is globally unique",
+			query:    `INSERT INTO tenants (name, api_key_hash) VALUES ($1, $2)`,
 			args:     []any{"other", fixtureAPIKeyHash},
 			wantCode: "23505",
 		},
