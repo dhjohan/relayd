@@ -117,8 +117,8 @@ func New(secrets ...string) (*Verifier, error) {
 }
 
 // parseSecret mirrors internal/crypto's parser. The duplication is forced by
-// the visibility rule (this package must not import internal/), and the
-// conformance test in internal/crypto keeps the two in step.
+// the visibility rule (this package must not import internal/); keep the two
+// in step when either changes.
 func parseSecret(secret string) ([]byte, error) {
 	encoded, ok := strings.CutPrefix(secret, SecretPrefix)
 	if !ok {
