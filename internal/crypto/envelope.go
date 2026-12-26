@@ -42,7 +42,8 @@ var (
 )
 
 // Envelope seals and opens secrets with AES-256-GCM. It is safe for concurrent
-// use: cipher.AEAD holds no per-call state.
+// use: cipher.AEAD holds no per-call state. The zero value is not usable; use
+// NewEnvelope.
 type Envelope struct {
 	aead cipher.AEAD
 }
@@ -82,6 +83,9 @@ func ParseMasterKey(encoded string) ([]byte, error) {
 // endpoint then cannot be opened as another endpoint's, even by someone who
 // can write rows (ARCHITECTURE.md invariant 9).
 func (e *Envelope) Seal(plaintext, aad []byte) ([]byte, error) {
+	if e.aead == nil {
+		return nil, ErrNotInitialized
+	}
 	nonce := make([]byte, nonceSize)
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, fmt.Errorf("crypto: read nonce: %w", err)
@@ -95,6 +99,9 @@ func (e *Envelope) Seal(plaintext, aad []byte) ([]byte, error) {
 
 // Open authenticates and decrypts a value produced by Seal with the same aad.
 func (e *Envelope) Open(sealed, aad []byte) ([]byte, error) {
+	if e.aead == nil {
+		return nil, ErrNotInitialized
+	}
 	if len(sealed) < 1+nonceSize+e.aead.Overhead() {
 		return nil, ErrDecrypt
 	}

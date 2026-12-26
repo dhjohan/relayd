@@ -64,6 +64,9 @@ var (
 	// ErrInvalidSecret means a configured secret is not "whsec_" + base64 of a
 	// spec-compliant length.
 	ErrInvalidSecret = errors.New("webhookverify: invalid secret")
+
+	// ErrNotInitialized means the zero value was used instead of New.
+	ErrNotInitialized = errors.New("webhookverify: verifier not initialized")
 )
 
 // Option configures a Verifier.
@@ -91,7 +94,8 @@ func WithClock(now func() time.Time) Option {
 }
 
 // Verifier checks signatures against one or more endpoint secrets. Pass the
-// previous secret alongside the current one during a rotation window.
+// previous secret alongside the current one during a rotation window. The zero
+// value is not usable; use New.
 type Verifier struct {
 	keys      [][]byte
 	tolerance time.Duration
@@ -150,6 +154,9 @@ func (v *Verifier) VerifyHTTP(h http.Header, payload []byte) error {
 // the bytes as sent, so re-formatting it here would break verification for
 // senders whose serialization differs from ours.
 func (v *Verifier) Verify(msgID, timestamp, signatureHeader string, payload []byte) error {
+	if v.now == nil {
+		return fmt.Errorf("%w: zero value; use New", ErrNotInitialized)
+	}
 	switch {
 	case msgID == "":
 		return fmt.Errorf("%w: %s", ErrMissingHeader, HeaderID)
