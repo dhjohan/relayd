@@ -1,14 +1,12 @@
 # relayd CI.
 #
 # Hardening rules for this file (enforced by review, see AGENTS.md):
-#   - top-level permissions: contents: read (least privilege; elevate per job
-#     only when strictly required)
+#   - top-level permissions: contents: read (least privilege; no job elevates)
 #   - every third-party action pinned to a full 40-char commit SHA with the
 #     version in a trailing comment; never mutable tags like @v7
 #   - never use pull_request_target with untrusted PR checkouts
-#   - code-quality jobs (golangci-lint, go vet, go test -race, govulncheck)
-#     are added by the bootstrap PR together with go.mod; this file must not
-#     reference targets that do not exist yet.
+#   - dev tools run via `go tool` using versions pinned in go.mod, so the only
+#     third-party actions needed are checkout/setup-go
 name: ci
 
 on:
@@ -60,3 +58,41 @@ jobs:
           docker run --rm \
             -v "$PWD:/check" -w /check \
             rhysd/actionlint@sha256:9d36088643581e728c969f35141f88139fec77280b2be23c1f66f8e40e1025e7
+
+  go-test:
+    name: Go build + race tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race ./...
+
+  go-quality:
+    name: Go lint + vuln audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: golangci-lint (version pinned in go.mod)
+        run: go tool golangci-lint run ./...
+
+      - name: govulncheck (version pinned in go.mod)
+        run: go tool govulncheck ./...
