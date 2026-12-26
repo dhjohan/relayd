@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dhjohan/relayd/internal/api"
 )
@@ -96,34 +97,37 @@ func TestReadyzNotReady(t *testing.T) {
 	}
 }
 
-func TestReadyzHonorsContextCancellation(t *testing.T) {
+func TestReadyzBoundsHungDependency(t *testing.T) {
 	// A dependency that blocks until its context is done simulates a hung
-	// backend; the probe must surface not-ready rather than hang.
+	// backend. The probe must surface not-ready once the server-side
+	// readiness deadline fires, rather than pinning the request forever.
+	//
+	// The client timeout is deliberately well above the server's 2s bound:
+	// a timely 503 proves the server bounded the check; a hang would fail
+	// here instead of passing vacuously.
 	srv := httptest.NewServer(api.NewRouter(func(ctx context.Context) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}))
 	defer srv.Close()
 
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/readyz", nil)
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Get(srv.URL + "/readyz")
 	if err != nil {
-		t.Fatalf("building request: %v", err)
-	}
-	// Cancel immediately so the 2s readiness timeout fires fast.
-	req = req.WithContext(mustCanceledContext(t))
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		// A client-side cancellation surfaces as a transport error; the
-		// important guarantee is that the server never hangs past its
-		// bounded readiness context.
-		t.Logf("request canceled client-side (acceptable): %v", err)
-		return
+		t.Fatalf("GET /readyz: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusServiceUnavailable)
+	}
+
+	var body map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decoding body: %v", err)
+	}
+	if body["status"] != "not_ready" {
+		t.Errorf("body status = %q, want %q", body["status"], "not_ready")
 	}
 }
 
@@ -155,12 +159,4 @@ func TestWrongMethodIsNotAllowed(t *testing.T) {
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusMethodNotAllowed)
 	}
-}
-
-// mustCanceledContext returns an already-canceled context for tests.
-func mustCanceledContext(t *testing.T) context.Context {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	return ctx
 }
