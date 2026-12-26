@@ -2,9 +2,10 @@
 // envelope that protects webhook signing secrets at rest, and the Standard
 // Webhooks HMAC signer used on the wire.
 //
-// Nothing here logs, formats, or returns plaintext secrets: callers hand a
-// secret in, get ciphertext or a signature back, and the errors are static
-// sentinels so a failure cannot echo key material into a log line.
+// Nothing here logs or echoes plaintext secrets: callers hand a secret in,
+// get ciphertext or a signature back, and the errors are static sentinels so
+// a failure cannot echo key material into a log line. Open returns the
+// decrypted plaintext to its caller by design.
 package crypto
 
 import (
