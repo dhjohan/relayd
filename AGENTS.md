@@ -13,10 +13,12 @@ public. Never commit secrets, tokens, private URLs, or local machine paths.
 
 ## Current state (read before acting)
 
-The Go module has **not** been bootstrapped yet: there is no `go.mod`, no
-`Makefile`, and no application code. The first feature PR adds them. Until
-then, only the *Repository checks* below are runnable. The PR that adds
-tooling must update this file in the same change.
+The Go module exists (`github.com/dhjohan/relayd`, Go 1.27.5 pinned in
+`go.mod`) with a CLI skeleton: `--mode api|worker|all`, JSON `slog` logging,
+graceful shutdown, and `/healthz` + `/readyz`. The **database layer and
+worker pool have not landed yet** — migrations, Postgres (`pgx`), the fair
+`SKIP LOCKED` claim, lease reaper, and the delivery worker come in later
+steps. Verify the current tree before assuming anything.
 
 ## Repository checks (runnable today)
 
@@ -32,14 +34,24 @@ tooling must update this file in the same change.
 scanner (gitleaks binary, repo-local `.tools/gitleaks`, or Docker) is
 available. Install it with the command above; never use `--no-verify`.
 
-## Commands (live once the Go toolchain lands)
+## Commands (canonical)
 
-- Build: `make build`
-- Lint + vet: `make lint` (golangci-lint) and `go vet ./...`
-- Unit tests: `make test` → `go test -race ./...`
-- Integration tests: `make test-integration` (needs Docker Compose Postgres)
-- Dependency audit: `make audit` → `govulncheck ./...`
+Run the `go` commands directly if `make` is unavailable — the Makefile is a
+thin wrapper, not the contract. Dev tools are pinned in `go.mod` via the
+`tool` directive and invoked with `go tool`, so their versions are
+reproducible with no separate installs.
+
+- Build: `go build ./cmd/relayd` (or `make build` → `bin/relayd`)
+- Lint: `go tool golangci-lint run ./...` (or `make lint`)
+- Vet: `go vet ./...` (or `make vet`)
+- Tests: `go test -race ./...` (or `make test`)
+- Vulnerability audit: `go tool govulncheck ./...` (or `make audit`)
 - Everything: `make verify`
+
+Windows: the race detector needs cgo, i.e. `CGO_ENABLED=1` and a C compiler
+(MinGW-w64 gcc, e.g. via WinLibs); Linux CI ships one. Integration tests
+(Postgres via Docker Compose) land with the database layer and are not
+available yet.
 
 Do not guess flags or library APIs: verify versions against `go.mod` /
 `go.sum` and official docs before writing code.
@@ -49,6 +61,10 @@ Do not guess flags or library APIs: verify versions against `go.mod` /
 - Layout: `cmd/` (binaries), `internal/` (private app code), `pkg/`
   (public library), `migrations/` (SQL), `loadtest/` (k6), `docs/adr/`.
 - `internal/` must never be imported from `pkg/` (Go visibility rule).
+- Dev tools declared via the `tool` directive are executed, never linked
+  into the binary (e.g. golangci-lint is GPL-3.0). Runtime dependencies
+  must be MIT/Apache-compatible with the repo's MIT license — verify each
+  before adding.
 - `migrations/*.sql` are an append-only log: never edit a shipped
   migration; add a new numbered one.
 - Queue state transitions (`pending/processing/delivered/dead_letter`,
@@ -57,9 +73,10 @@ Do not guess flags or library APIs: verify versions against `go.mod` /
 - Secrets at rest go through `internal/crypto` (AES-256-GCM envelope).
   Plaintext signing secrets and event payloads must never be logged.
 - Webhook signatures follow the Standard Webhooks spec; never invent
-  header formats or signature schemes.
+  header formats or schemes. `webhook-id` is stable per delivery (not per
+  attempt) so receivers can dedupe retries.
 - SSRF defenses live at dial time (`net.Dialer.Control`), never only at
-  URL-registration time.
+  URL-registration time; the sender must not use environment proxies.
 - Prometheus metrics labels must stay low-cardinality: no `tenant_id`,
   `endpoint_id`, or per-event labels.
 
@@ -100,8 +117,7 @@ raw output pasted into the PR (never self-certify):
 
 1. Repository checks above: secret scan clean, hooks pass.
 2. `actionlint` clean on `.github/workflows`.
-3. Post-bootstrap: `make lint`, `go vet ./...`, and `go test -race ./...`
-   all green.
+3. `make verify` (build, lint, vet, race tests, vuln audit) all green.
 4. Any new dependency passes the verification rule above and is recorded
    in the PR description.
 
