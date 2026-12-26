@@ -48,6 +48,15 @@ func run() error {
 		"http_addr", cfg.HTTPAddr,
 	)
 
+	// The envelope has no consumer until the control-plane API lands; until
+	// then a missing key is a warning, not a startup failure. Once endpoints
+	// can be stored it becomes required (fail-fast), so the log states plainly
+	// which state the process is in.
+	if cfg.MasterKey == "" {
+		slog.Warn("no master key configured; webhook signing secrets cannot be stored",
+			"hint", "set RELAYD_MASTER_KEY to 32 base64-encoded bytes (openssl rand -base64 32)")
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
