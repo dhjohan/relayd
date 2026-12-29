@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	apiKeyPrefix      = "rld_"
-	apiKeyRandomBytes = 32
+	credentialPrefix      = "rld_"
+	credentialRandomBytes = 32
 )
 
 // Tenant is a row from the tenants table. Plaintext API keys are never stored.
@@ -39,17 +39,20 @@ func NewTenantStore(pool *pgxpool.Pool) *TenantStore {
 	return &TenantStore{pool: pool}
 }
 
-// GenerateAPIKey creates a new CSPRNG tenant API key.
-func GenerateAPIKey() (string, error) {
-	buf := make([]byte, apiKeyRandomBytes)
+// GenerateCredential creates a new CSPRNG tenant API key. The key is a
+// 256-bit random credential, not a user-chosen password, so a fast SHA-256
+// digest is appropriate for storage and constant-time equality comparisons.
+func GenerateCredential() (string, error) {
+	buf := make([]byte, credentialRandomBytes)
 	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
-		return "", fmt.Errorf("generate api key: %w", err)
+		return "", fmt.Errorf("generate tenant credential: %w", err)
 	}
-	return apiKeyPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
+	return credentialPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// HashAPIKey returns the lowercase SHA-256 hex digest of a plaintext API key.
-func HashAPIKey(plaintext string) string {
+// HashCredential returns the lowercase SHA-256 hex digest of a plaintext
+// tenant credential.
+func HashCredential(plaintext string) string {
 	sum := sha256.Sum256([]byte(plaintext))
 	return hex.EncodeToString(sum[:])
 }
@@ -61,11 +64,11 @@ func (s *TenantStore) Create(ctx context.Context, name string) (Tenant, string, 
 	if trimmed == "" {
 		return Tenant{}, "", fmt.Errorf("%w: tenant name must not be empty", ErrInvalidInput)
 	}
-	plaintextKey, err := GenerateAPIKey()
+	plaintextCredential, err := GenerateCredential()
 	if err != nil {
 		return Tenant{}, "", err
 	}
-	keyHash := HashAPIKey(plaintextKey)
+	keyHash := HashCredential(plaintextCredential)
 
 	var t Tenant
 	err = s.pool.QueryRow(ctx, `
@@ -76,7 +79,7 @@ func (s *TenantStore) Create(ctx context.Context, name string) (Tenant, string, 
 	if err != nil {
 		return Tenant{}, "", fmt.Errorf("insert tenant: %w", err)
 	}
-	return t, plaintextKey, nil
+	return t, plaintextCredential, nil
 }
 
 // GetByAPIKeyHash retrieves a tenant by lowercase SHA-256 hex API key hash.

@@ -104,7 +104,7 @@ func TestTenantProvisioningAndLookup(t *testing.T) {
 
 	ts := store.NewTenantStore(pool)
 
-	tenant, apiKey, err := ts.Create(ctx, testTenantName)
+	tenant, credential, err := ts.Create(ctx, testTenantName)
 	if err != nil {
 		t.Fatalf("Create(): %v", err)
 	}
@@ -120,14 +120,14 @@ func TestTenantProvisioningAndLookup(t *testing.T) {
 	if len(tenant.APIKeyHash) != 64 {
 		t.Fatalf("api_key_hash len = %d, want 64", len(tenant.APIKeyHash))
 	}
-	if tenant.APIKeyHash == apiKey {
+	if tenant.APIKeyHash == credential {
 		t.Fatal("api_key_hash must not equal plaintext key")
 	}
-	if store.HashAPIKey(apiKey) != tenant.APIKeyHash {
+	if store.HashCredential(credential) != tenant.APIKeyHash {
 		t.Fatal("stored hash does not match SHA-256 of plaintext key")
 	}
-	if !strings.HasPrefix(apiKey, "rld_") {
-		t.Fatalf("api key prefix = %q, want rld_", apiKey[:4])
+	if !strings.HasPrefix(credential, "rld_") {
+		t.Fatalf("api key prefix = %q, want rld_", credential[:4])
 	}
 
 	got, err := ts.GetByAPIKeyHash(ctx, tenant.APIKeyHash)
@@ -138,7 +138,7 @@ func TestTenantProvisioningAndLookup(t *testing.T) {
 		t.Fatalf("looked-up id = %q, want %q", got.ID, tenant.ID)
 	}
 
-	_, err = ts.GetByAPIKeyHash(ctx, store.HashAPIKey("nonexistent"))
+	_, err = ts.GetByAPIKeyHash(ctx, store.HashCredential("nonexistent"))
 	if err == nil {
 		t.Fatal("expected ErrNotFound for unknown hash")
 	}
@@ -659,7 +659,7 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 	}
 	eventStore := store.NewEventStore(pool)
 
-	tenant, apiKey, err := tenantStore.Create(ctx, testTenantName)
+	tenant, credential, err := tenantStore.Create(ctx, testTenantName)
 	if err != nil {
 		t.Fatalf("create tenant: %v", err)
 	}
@@ -708,7 +708,7 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 				mu.Unlock()
 				return
 			}
-			req.Header.Set("Authorization", "Bearer "+apiKey)
+			req.Header.Set("Authorization", "Bearer "+credential)
 			req.Header.Set("Idempotency-Key", idemKey)
 			req.Header.Set("Content-Type", "application/json")
 			resp, doErr := http.DefaultClient.Do(req)
@@ -782,7 +782,7 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Authorization", "Bearer "+credential)
 	req.Header.Set("Idempotency-Key", idemKey)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)

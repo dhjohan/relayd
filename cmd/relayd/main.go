@@ -86,7 +86,7 @@ func runCreateTenant(args []string, stdout, stderr io.Writer) error {
 	}
 	defer pool.Close()
 
-	tenant, apiKey, err := store.NewTenantStore(pool).Create(ctx, name)
+	tenant, credential, err := store.NewTenantStore(pool).Create(ctx, name)
 	if err != nil {
 		return fmt.Errorf("create tenant: %w", err)
 	}
@@ -94,7 +94,7 @@ func runCreateTenant(args []string, stdout, stderr io.Writer) error {
 	out := map[string]any{
 		"id":         tenant.ID,
 		"name":       tenant.Name,
-		"api_key":    apiKey,
+		"api_key":    credential,
 		"created_at": tenant.CreatedAt.UTC().Format(time.RFC3339),
 	}
 	if err := json.NewEncoder(stdout).Encode(out); err != nil {
