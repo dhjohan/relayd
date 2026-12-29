@@ -1,10 +1,10 @@
-// Command relayd runs the relayd control plane, the delivery worker, or both
-// in one process. Horizontal scaling is done by running multiple instances
-// that share only Postgres (see docs/adr/ once it lands).
+// Command relayd runs the relayd control plane, the delivery worker, both in
+// one process, or administrative subcommands (relayd admin create-tenant).
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,69 +13,149 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/dhjohan/relayd/internal/api"
+	"github.com/dhjohan/relayd/internal/clock"
 	"github.com/dhjohan/relayd/internal/config"
+	"github.com/dhjohan/relayd/internal/crypto"
 	"github.com/dhjohan/relayd/internal/store"
 )
 
-// shutdownTimeout bounds how long in-flight work may finish after SIGINT or
-// SIGTERM before the process exits regardless.
 const shutdownTimeout = 15 * time.Second
 
 func main() {
-	if err := run(); err != nil {
+	if err := dispatch(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		slog.Error("relayd exited with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func dispatch(args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "admin" {
+		return runAdmin(args[1:], stdout, stderr)
+	}
+	return runServer(args, stdout)
+}
+
+func runAdmin(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("admin subcommand required (supported: create-tenant)")
+	}
+	switch args[0] {
+	case "create-tenant":
+		return runCreateTenant(args[1:], stdout, stderr)
+	default:
+		return fmt.Errorf("unknown admin subcommand %q (supported: create-tenant)", args[0])
+	}
+}
+
+func runCreateTenant(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("create-tenant", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var name string
+	fs.StringVar(&name, "name", "", "tenant name (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("--name is required")
+	}
+
+	cfg, err := config.LoadAdmin()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	// Keep stdout clean for the one-time JSON credential output.
+	slog.SetDefault(newLogger(cfg.LogLevel, stderr))
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := setupDatabase(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	tenant, apiKey, err := store.NewTenantStore(pool).Create(ctx, name)
+	if err != nil {
+		return fmt.Errorf("create tenant: %w", err)
+	}
+
+	out := map[string]any{
+		"id":         tenant.ID,
+		"name":       tenant.Name,
+		"api_key":    apiKey,
+		"created_at": tenant.CreatedAt.UTC().Format(time.RFC3339),
+	}
+	if err := json.NewEncoder(stdout).Encode(out); err != nil {
+		return fmt.Errorf("write tenant output: %w", err)
+	}
+	return nil
+}
+
+func runServer(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("relayd", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
 	var modeFlag string
-	flag.StringVar(&modeFlag, "mode", "", "runtime mode: api, worker, or all (overrides RELAYD_MODE)")
-	flag.Parse()
+	fs.StringVar(&modeFlag, "mode", "", "runtime mode: api, worker, or all (overrides RELAYD_MODE)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	cfg, err := config.Load(modeFlag)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	slog.SetDefault(newLogger(cfg.LogLevel, os.Stdout))
+	slog.SetDefault(newLogger(cfg.LogLevel, stdout))
 	slog.Info("relayd starting",
 		"mode", string(cfg.Mode),
 		"http_addr", cfg.HTTPAddr,
 	)
 
-	// The envelope has no consumer until the control-plane API lands; until
-	// then a missing key is a warning, not a startup failure. Once endpoints
-	// can be stored it becomes required (fail-fast), so the log states plainly
-	// which state the process is in.
-	if cfg.MasterKey == "" {
-		slog.Warn("no master key configured; webhook signing secrets cannot be stored",
-			"hint", "set RELAYD_MASTER_KEY to 32 base64-encoded bytes (openssl rand -base64 32)")
+	masterKeyBytes, err := crypto.ParseMasterKey(cfg.MasterKey)
+	if err != nil {
+		return fmt.Errorf("parse master key: %w", err)
+	}
+	env, err := crypto.NewEnvelope(masterKeyBytes)
+	if err != nil {
+		return fmt.Errorf("init envelope: %w", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Bring up the database (when configured): migrate, then open the pool.
-	// Readiness reflects a real pool ping instead of AlwaysReady. The DSN is
-	// never logged — it may embed a password.
-	ready, closePool, err := setupDatabase(ctx, cfg)
+	pool, err := setupDatabase(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
 	if err != nil {
 		return err
 	}
-	defer closePool()
+	defer pool.Close()
 
-	// errCh receives the HTTP server's terminal error (nil on clean stop),
-	// so a failed bind exits non-zero instead of idling forever.
+	endpointStore, err := store.NewEndpointStore(pool, env, clock.RealClock{})
+	if err != nil {
+		return fmt.Errorf("init endpoint store: %w", err)
+	}
+	adapter := &apiAdapter{
+		tenants:   store.NewTenantStore(pool),
+		endpoints: endpointStore,
+		events:    store.NewEventStore(pool),
+	}
+
 	errCh := make(chan error, 1)
 
 	var srv *http.Server
 	if cfg.Mode == config.ModeAPI || cfg.Mode == config.ModeAll {
-		srv = newServer(cfg, ready)
+		srv = newServer(cfg, api.NewControlPlaneRouter(store.Readiness(pool), adapter.deps()))
 		go func() {
 			err := srv.ListenAndServe()
 			if errors.Is(err, http.ErrServerClosed) {
@@ -86,8 +166,6 @@ func run() error {
 	}
 
 	if cfg.Mode == config.ModeWorker || cfg.Mode == config.ModeAll {
-		// The worker pool lands in a later step; keep the process alive so
-		// `--mode=worker` is a valid deployment target from day one.
 		slog.Info("worker mode enabled", "note", "worker pool lands in a later step; running idle")
 	}
 
@@ -98,7 +176,6 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("http server: %w", err)
 		}
-		// Server stopped without a signal; nothing left to do.
 		return nil
 	}
 
@@ -114,43 +191,25 @@ func run() error {
 	return nil
 }
 
-// setupDatabase brings up the datastore when a DSN is configured: it applies
-// pending migrations, opens the application pool, and returns a readiness
-// probe backed by a real pool ping. When no DSN is set (a transitional state
-// until the control-plane API makes the database required), it logs a warning
-// and falls back to AlwaysReady so the process still serves its health
-// endpoints. The returned closePool is always safe to call.
-//
-// The DSN is never logged: it may embed a password.
-func setupDatabase(ctx context.Context, cfg config.Config) (api.Readiness, func(), error) {
-	noop := func() {}
-
-	if cfg.DatabaseURL == "" {
-		slog.Warn("no database configured; readiness reports ready without a dependency check",
-			"hint", "set RELAYD_DATABASE_URL to enable the datastore (see .env.example)")
-		return api.AlwaysReady, noop, nil
+// setupDatabase applies pending migrations and opens the application pool.
+// The DSN is never logged because it may embed a password.
+func setupDatabase(ctx context.Context, databaseURL string, maxConns int32) (*pgxpool.Pool, error) {
+	if err := store.Migrate(ctx, databaseURL); err != nil {
+		return nil, fmt.Errorf("migrations: %w", err)
 	}
-
-	if err := store.Migrate(ctx, cfg.DatabaseURL); err != nil {
-		return nil, noop, fmt.Errorf("migrations: %w", err)
-	}
-
-	pool, err := store.Open(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
+	pool, err := store.Open(ctx, databaseURL, maxConns)
 	if err != nil {
-		return nil, noop, fmt.Errorf("database: %w", err)
+		return nil, fmt.Errorf("database: %w", err)
 	}
-
-	slog.Info("database ready", "max_conns", cfg.DBMaxConns)
-	return store.Readiness(pool), pool.Close, nil
+	slog.Info("database ready", "max_conns", maxConns)
+	return pool, nil
 }
 
 // newServer builds the HTTP server with explicit timeouts on every field.
-// No timeout is left at Go's default of "none".
-func newServer(cfg config.Config, ready api.Readiness) *http.Server {
+func newServer(cfg config.Config, handler http.Handler) *http.Server {
 	return &http.Server{
-		Addr:    cfg.HTTPAddr,
-		Handler: api.NewRouter(ready),
-		// ReadHeaderTimeout guards against Slowloris-style header stalls.
+		Addr:              cfg.HTTPAddr,
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -158,9 +217,7 @@ func newServer(cfg config.Config, ready api.Readiness) *http.Server {
 	}
 }
 
-// newLogger returns a JSON slog logger at the configured level, writing to
-// w (os.Stdout in production; a buffer in tests). Structured logs are the
-// operator's primary window into delivery behavior.
+// newLogger returns a JSON slog logger at the configured level, writing to w.
 func newLogger(level config.LogLevel, w io.Writer) *slog.Logger {
 	var lvl slog.Level
 	switch level {
@@ -173,8 +230,6 @@ func newLogger(level config.LogLevel, w io.Writer) *slog.Logger {
 	case config.Info:
 		lvl = slog.LevelInfo
 	default:
-		// Unreachable: config validation rejects other values. Defensive
-		// default keeps the logger usable if that invariant ever changes.
 		lvl = slog.LevelInfo
 	}
 	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: lvl}))

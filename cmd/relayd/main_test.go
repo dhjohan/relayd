@@ -66,3 +66,38 @@ func TestNewLoggerLevelFiltering(t *testing.T) {
 		})
 	}
 }
+
+// TestDispatchAdminValidation covers the admin subcommand entry path: flag
+// parsing, required --name, unknown subcommands, and positional argument
+// rejection. It does not touch the database.
+func TestDispatchAdminValidation(t *testing.T) {
+	var out, errBuf strings.Builder
+
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "no subcommand", args: []string{"admin"}, want: "admin subcommand required"},
+		{name: "unknown subcommand", args: []string{"admin", "bogus"}, want: "unknown admin subcommand"},
+		{name: "missing name", args: []string{"admin", "create-tenant"}, want: "--name is required"},
+		{name: "positional args", args: []string{"admin", "create-tenant", "--name", "acme", "extra"}, want: "unexpected positional arguments"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out.Reset()
+			errBuf.Reset()
+			err := dispatch(tt.args, &out, &errBuf)
+			if err == nil {
+				t.Fatalf("dispatch(%v): expected error, got nil", tt.args)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("dispatch(%v) error = %q, want %q", tt.args, err.Error(), tt.want)
+			}
+			if out.String() != "" {
+				t.Errorf("dispatch(%v) wrote to stdout: %q", tt.args, out.String())
+			}
+		})
+	}
+}
