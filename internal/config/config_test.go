@@ -9,8 +9,8 @@ import (
 	"github.com/dhjohan/relayd/internal/config"
 )
 
-// envKeys are the environment variables Load reads. Every test starts from a
-// hermetic baseline by unsetting all of them, then sets only what it needs.
+const testDSN = "postgres://localhost:5432/relayd?sslmode=disable"
+
 var envKeys = []string{
 	"RELAYD_MODE",
 	"RELAYD_LOG_LEVEL",
@@ -20,9 +20,10 @@ var envKeys = []string{
 	"RELAYD_MASTER_KEY",
 }
 
-// unsetEnv removes the given variables for the duration of the test and
-// restores any that previously existed. t.Setenv cannot unset, so this helper
-// exists to simulate a truly-absent variable.
+func testMasterKey() string {
+	return base64.StdEncoding.EncodeToString(make([]byte, 32))
+}
+
 func unsetEnv(t *testing.T, keys ...string) {
 	t.Helper()
 	for _, key := range keys {
@@ -33,8 +34,15 @@ func unsetEnv(t *testing.T, keys ...string) {
 	}
 }
 
-func TestLoadDefaults(t *testing.T) {
+func setRequiredBaseline(t *testing.T) {
+	t.Helper()
 	unsetEnv(t, envKeys...)
+	t.Setenv("RELAYD_DATABASE_URL", testDSN)
+	t.Setenv("RELAYD_MASTER_KEY", testMasterKey())
+}
+
+func TestLoadDefaults(t *testing.T) {
+	setRequiredBaseline(t)
 
 	cfg, err := config.Load("")
 	if err != nil {
@@ -49,16 +57,19 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.HTTPAddr != ":8080" {
 		t.Errorf("HTTPAddr = %q, want %q", cfg.HTTPAddr, ":8080")
 	}
-	if cfg.DatabaseURL != "" {
-		t.Errorf("DatabaseURL = %q, want empty (no database configured)", cfg.DatabaseURL)
+	if cfg.DatabaseURL != testDSN {
+		t.Errorf("DatabaseURL = %q, want %q", cfg.DatabaseURL, testDSN)
 	}
 	if cfg.DBMaxConns != 4 {
 		t.Errorf("DBMaxConns = %d, want %d", cfg.DBMaxConns, 4)
 	}
+	if cfg.MasterKey != testMasterKey() {
+		t.Error("MasterKey was not carried through")
+	}
 }
 
 func TestLoadFromEnv(t *testing.T) {
-	unsetEnv(t, envKeys...)
+	setRequiredBaseline(t)
 	t.Setenv("RELAYD_MODE", "worker")
 	t.Setenv("RELAYD_LOG_LEVEL", "debug")
 	t.Setenv("RELAYD_HTTP_ADDR", ":9999")
@@ -67,19 +78,13 @@ func TestLoadFromEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(): unexpected error: %v", err)
 	}
-	if cfg.Mode != config.ModeWorker {
-		t.Errorf("Mode = %q, want %q", cfg.Mode, config.ModeWorker)
-	}
-	if cfg.LogLevel != config.Debug {
-		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, config.Debug)
-	}
-	if cfg.HTTPAddr != ":9999" {
-		t.Errorf("HTTPAddr = %q, want %q", cfg.HTTPAddr, ":9999")
+	if cfg.Mode != config.ModeWorker || cfg.LogLevel != config.Debug || cfg.HTTPAddr != ":9999" {
+		t.Errorf("unexpected config: %+v", cfg)
 	}
 }
 
 func TestLoadModeOverrideWins(t *testing.T) {
-	unsetEnv(t, envKeys...)
+	setRequiredBaseline(t)
 	t.Setenv("RELAYD_MODE", "all")
 
 	cfg, err := config.Load("api")
@@ -87,12 +92,12 @@ func TestLoadModeOverrideWins(t *testing.T) {
 		t.Fatalf("Load(): unexpected error: %v", err)
 	}
 	if cfg.Mode != config.ModeAPI {
-		t.Errorf("Mode = %q, want %q (flag override must win over env)", cfg.Mode, config.ModeAPI)
+		t.Errorf("Mode = %q, want %q", cfg.Mode, config.ModeAPI)
 	}
 }
 
 func TestLoadTrimsAndLowercases(t *testing.T) {
-	unsetEnv(t, envKeys...)
+	setRequiredBaseline(t)
 	t.Setenv("RELAYD_MODE", " API ")
 	t.Setenv("RELAYD_LOG_LEVEL", " WARN ")
 
@@ -100,98 +105,106 @@ func TestLoadTrimsAndLowercases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(): unexpected error: %v", err)
 	}
-	if cfg.Mode != config.ModeAPI {
-		t.Errorf("Mode = %q, want %q", cfg.Mode, config.ModeAPI)
-	}
-	if cfg.LogLevel != config.Warn {
-		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, config.Warn)
+	if cfg.Mode != config.ModeAPI || cfg.LogLevel != config.Warn {
+		t.Errorf("unexpected Mode/LogLevel: %q/%q", cfg.Mode, cfg.LogLevel)
 	}
 }
 
 func TestLoadRejectsInvalidMode(t *testing.T) {
-	unsetEnv(t, envKeys...)
+	setRequiredBaseline(t)
 	t.Setenv("RELAYD_MODE", "bogus")
 
 	_, err := config.Load("")
-	if err == nil {
-		t.Fatal("Load() with invalid mode: expected error, got nil")
-	}
-	if !strings.Contains(err.Error(), "mode") {
-		t.Errorf("error %q should mention the invalid mode", err)
+	if err == nil || !strings.Contains(err.Error(), "mode") {
+		t.Fatalf("expected invalid mode error, got %v", err)
 	}
 }
 
 func TestLoadRejectsInvalidLogLevel(t *testing.T) {
-	unsetEnv(t, envKeys...)
+	setRequiredBaseline(t)
 	t.Setenv("RELAYD_LOG_LEVEL", "verbose")
 
 	_, err := config.Load("")
-	if err == nil {
-		t.Fatal("Load() with invalid log level: expected error, got nil")
-	}
-	if !strings.Contains(err.Error(), "log level") {
-		t.Errorf("error %q should mention the invalid log level", err)
+	if err == nil || !strings.Contains(err.Error(), "log level") {
+		t.Fatalf("expected invalid log level error, got %v", err)
 	}
 }
 
 func TestLoadRejectsEmptyHTTPAddr(t *testing.T) {
-	unsetEnv(t, envKeys...)
+	setRequiredBaseline(t)
 	t.Setenv("RELAYD_HTTP_ADDR", "   ")
 
 	_, err := config.Load("")
-	if err == nil {
-		t.Fatal("Load() with whitespace-only addr: expected error, got nil")
-	}
-	if !strings.Contains(err.Error(), "RELAYD_HTTP_ADDR") {
-		t.Errorf("error %q should mention RELAYD_HTTP_ADDR", err)
+	if err == nil || !strings.Contains(err.Error(), "RELAYD_HTTP_ADDR") {
+		t.Fatalf("expected RELAYD_HTTP_ADDR error, got %v", err)
 	}
 }
 
 func TestLoadRejectsExplicitlyEmptyMode(t *testing.T) {
-	// An explicitly-set-but-empty mode is a mistake, not a request for the
-	// default; it must fail fast rather than silently run as "all".
-	unsetEnv(t, envKeys...)
+	setRequiredBaseline(t)
 	t.Setenv("RELAYD_MODE", "")
 
-	_, err := config.Load("")
-	if err == nil {
+	if _, err := config.Load(""); err == nil {
 		t.Fatal("Load() with explicit-empty mode: expected error, got nil")
 	}
 }
 
-func TestLoadDatabaseURL(t *testing.T) {
-	// Credential-free DSN on purpose: this test verifies pass-through, not
-	// auth, and hardcoded credentials in source are a gosec finding (G101).
-	const dsn = "postgres://localhost:5432/relayd?sslmode=disable"
-	unsetEnv(t, envKeys...)
-	t.Setenv("RELAYD_DATABASE_URL", dsn)
-
-	cfg, err := config.Load("")
-	if err != nil {
-		t.Fatalf("Load(): unexpected error: %v", err)
-	}
-	if cfg.DatabaseURL != dsn {
-		t.Errorf("DatabaseURL = %q, want the configured DSN", cfg.DatabaseURL)
+func TestLoadRequiresDatabaseURLInAllModes(t *testing.T) {
+	for _, mode := range []string{"api", "worker", "all"} {
+		for _, tc := range []struct {
+			name  string
+			value string
+			unset bool
+		}{
+			{name: "unset", unset: true},
+			{name: "empty", value: ""},
+			{name: "whitespace", value: "   "},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				setRequiredBaseline(t)
+				if tc.unset {
+					_ = os.Unsetenv("RELAYD_DATABASE_URL")
+				} else {
+					t.Setenv("RELAYD_DATABASE_URL", tc.value)
+				}
+				_, err := config.Load(mode)
+				if err == nil || !strings.Contains(err.Error(), "RELAYD_DATABASE_URL") {
+					t.Fatalf("expected RELAYD_DATABASE_URL error for %s/%s, got %v", mode, tc.name, err)
+				}
+			})
+		}
 	}
 }
 
-func TestLoadRejectsExplicitlyEmptyDatabaseURL(t *testing.T) {
-	// An explicitly-set-but-empty DSN is a mistake (e.g. a truncated .env),
-	// not a silent request to run without a database.
-	unsetEnv(t, envKeys...)
-	t.Setenv("RELAYD_DATABASE_URL", "")
-
-	_, err := config.Load("")
-	if err == nil {
-		t.Fatal("Load() with explicit-empty RELAYD_DATABASE_URL: expected error, got nil")
-	}
-	if !strings.Contains(err.Error(), "RELAYD_DATABASE_URL") {
-		t.Errorf("error %q should mention RELAYD_DATABASE_URL", err)
+func TestLoadRequiresMasterKeyInAllModes(t *testing.T) {
+	for _, mode := range []string{"api", "worker", "all"} {
+		for _, tc := range []struct {
+			name  string
+			value string
+			unset bool
+		}{
+			{name: "unset", unset: true},
+			{name: "empty", value: ""},
+			{name: "whitespace", value: "   "},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				setRequiredBaseline(t)
+				if tc.unset {
+					_ = os.Unsetenv("RELAYD_MASTER_KEY")
+				} else {
+					t.Setenv("RELAYD_MASTER_KEY", tc.value)
+				}
+				_, err := config.Load(mode)
+				if err == nil || !strings.Contains(err.Error(), "RELAYD_MASTER_KEY") {
+					t.Fatalf("expected RELAYD_MASTER_KEY error for %s/%s, got %v", mode, tc.name, err)
+				}
+			})
+		}
 	}
 }
 
 func TestLoadDBMaxConns(t *testing.T) {
-	unsetEnv(t, envKeys...)
+	setRequiredBaseline(t)
 	t.Setenv("RELAYD_DB_MAX_CONNS", "16")
 
 	cfg, err := config.Load("")
@@ -206,31 +219,14 @@ func TestLoadDBMaxConns(t *testing.T) {
 func TestLoadRejectsInvalidDBMaxConns(t *testing.T) {
 	for _, value := range []string{"", "0", "-3", "not-a-number"} {
 		t.Run("value="+value, func(t *testing.T) {
-			unsetEnv(t, envKeys...)
+			setRequiredBaseline(t)
 			t.Setenv("RELAYD_DB_MAX_CONNS", value)
 
 			_, err := config.Load("")
-			if err == nil {
-				t.Fatalf("Load() with RELAYD_DB_MAX_CONNS=%q: expected error, got nil", value)
-			}
-			if !strings.Contains(err.Error(), "RELAYD_DB_MAX_CONNS") {
-				t.Errorf("error %q should mention RELAYD_DB_MAX_CONNS", err)
+			if err == nil || !strings.Contains(err.Error(), "RELAYD_DB_MAX_CONNS") {
+				t.Fatalf("expected RELAYD_DB_MAX_CONNS error for %q, got %v", value, err)
 			}
 		})
-	}
-}
-
-func TestLoadMasterKey(t *testing.T) {
-	unsetEnv(t, envKeys...)
-	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
-	t.Setenv("RELAYD_MASTER_KEY", key)
-
-	cfg, err := config.Load("")
-	if err != nil {
-		t.Fatalf("Load() with a valid master key: unexpected error: %v", err)
-	}
-	if cfg.MasterKey != key {
-		t.Error("MasterKey was not carried through from the environment")
 	}
 }
 
@@ -241,17 +237,13 @@ func TestLoadRejectsMalformedMasterKey(t *testing.T) {
 	}
 	for name, value := range cases {
 		t.Run(name, func(t *testing.T) {
-			unsetEnv(t, envKeys...)
+			setRequiredBaseline(t)
 			t.Setenv("RELAYD_MASTER_KEY", value)
 
 			_, err := config.Load("")
-			if err == nil {
-				t.Fatalf("Load() with master key case %q: expected error, got nil", name)
+			if err == nil || !strings.Contains(err.Error(), "RELAYD_MASTER_KEY") {
+				t.Fatalf("expected RELAYD_MASTER_KEY error for %q, got %v", name, err)
 			}
-			if !strings.Contains(err.Error(), "RELAYD_MASTER_KEY") {
-				t.Errorf("error %q should mention RELAYD_MASTER_KEY", err)
-			}
-			// Configuration values are secrets; a startup error is logged.
 			if strings.Contains(err.Error(), value) {
 				t.Errorf("error %q leaks the configured value", err)
 			}
@@ -259,17 +251,35 @@ func TestLoadRejectsMalformedMasterKey(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsExplicitlyEmptyMasterKey(t *testing.T) {
-	// An explicitly-set-but-empty key is a mistake, not a request to run
-	// without an envelope; the process must refuse to start.
+func TestLoadAdmin(t *testing.T) {
 	unsetEnv(t, envKeys...)
-	t.Setenv("RELAYD_MASTER_KEY", "")
+	t.Setenv("RELAYD_DATABASE_URL", testDSN)
 
-	_, err := config.Load("")
-	if err == nil {
-		t.Fatal("Load() with explicit-empty RELAYD_MASTER_KEY: expected error, got nil")
+	cfg, err := config.LoadAdmin()
+	if err != nil {
+		t.Fatalf("LoadAdmin() without RELAYD_MASTER_KEY: unexpected error: %v", err)
 	}
-	if !strings.Contains(err.Error(), "RELAYD_MASTER_KEY") {
-		t.Errorf("error %q should mention RELAYD_MASTER_KEY", err)
+	if cfg.DatabaseURL != testDSN || cfg.DBMaxConns != 4 || cfg.LogLevel != config.Info {
+		t.Errorf("unexpected admin config: %+v", cfg)
+	}
+
+	_ = os.Unsetenv("RELAYD_DATABASE_URL")
+	if _, err := config.LoadAdmin(); err == nil || !strings.Contains(err.Error(), "RELAYD_DATABASE_URL") {
+		t.Fatalf("LoadAdmin() without RELAYD_DATABASE_URL: got %v", err)
+	}
+}
+
+func TestLoadAdminLogLevel(t *testing.T) {
+	unsetEnv(t, envKeys...)
+	t.Setenv("RELAYD_DATABASE_URL", testDSN)
+	t.Setenv("RELAYD_LOG_LEVEL", "debug")
+	t.Setenv("RELAYD_DB_MAX_CONNS", "8")
+
+	cfg, err := config.LoadAdmin()
+	if err != nil {
+		t.Fatalf("LoadAdmin(): unexpected error: %v", err)
+	}
+	if cfg.LogLevel != config.Debug || cfg.DBMaxConns != 8 {
+		t.Errorf("unexpected admin config: %+v", cfg)
 	}
 }

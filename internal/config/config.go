@@ -1,9 +1,6 @@
 // Package config loads and validates relayd runtime configuration from the
-// environment. Configuration fails fast: an invalid value is a startup error,
-// never a silently ignored default.
-//
-// More fields (worker tuning) land with the steps that consume them; this
-// package stays limited to what actually runs.
+// environment. Configuration fails fast: a missing or invalid value is a
+// startup error, never a silently ignored default.
 package config
 
 import (
@@ -36,79 +33,62 @@ const (
 	Error LogLevel = "error"
 )
 
-// Config is the validated runtime configuration.
+// defaultDBMaxConns is the pool ceiling when RELAYD_DB_MAX_CONNS is unset.
+const defaultDBMaxConns int32 = 4
+
+// Config is the validated runtime configuration for server modes.
+//
+// Both RELAYD_DATABASE_URL and RELAYD_MASTER_KEY are required in all modes.
+// An explicitly-set-but-empty value for either is a startup error, not a
+// request to run without the dependency.
 type Config struct {
-	Mode     Mode
-	LogLevel LogLevel
-	HTTPAddr string
-
-	// DatabaseURL is the Postgres DSN. Empty means "no database configured":
-	// the process still serves its health endpoints, and readiness reports
-	// ready without a dependency check. The control-plane API (a later step)
-	// will make this required. An explicitly-set-but-empty value is a startup
-	// error, not a request to disable the database.
+	Mode        Mode
+	LogLevel    LogLevel
+	HTTPAddr    string
 	DatabaseURL string
+	DBMaxConns  int32
+	MasterKey   string
+}
 
-	// DBMaxConns bounds the pgxpool size. It is only meaningful when
-	// DatabaseURL is set; RELAYD_DB_MAX_CONNS unset yields
-	// defaultDBMaxConns.
-	DBMaxConns int32
-
-	// MasterKey is the base64-encoded 32-byte AES-256-GCM key for the secret
-	// envelope. Empty means "not configured": the envelope has no consumer
-	// until the control-plane API lands and makes this required. An
-	// explicitly-set-but-blank value is a startup error, not a request to run
-	// without encryption.
-	MasterKey string
+// AdminConfig is the validated configuration for database-only CLI commands
+// such as "relayd admin create-tenant". It requires RELAYD_DATABASE_URL only,
+// so operators do not need RELAYD_MASTER_KEY to provision tenants.
+type AdminConfig struct {
+	LogLevel    LogLevel
+	DatabaseURL string
+	DBMaxConns  int32
 }
 
 // Load reads configuration from the environment, applies defaults, and
 // validates. modeOverride (e.g. the --mode flag) wins over RELAYD_MODE when
-// non-empty. It returns an error for any invalid value.
+// non-empty. Both RELAYD_DATABASE_URL and RELAYD_MASTER_KEY are required in
+// all modes.
 func Load(modeOverride string) (Config, error) {
 	mode := modeOverride
 	if strings.TrimSpace(mode) == "" {
 		mode = getenv("RELAYD_MODE", string(ModeAll))
 	}
 
+	dbURL, err := requiredEnv("RELAYD_DATABASE_URL")
+	if err != nil {
+		return Config{}, err
+	}
+	dbMaxConns, err := parseDBMaxConns()
+	if err != nil {
+		return Config{}, err
+	}
+	masterKey, err := requiredEnv("RELAYD_MASTER_KEY")
+	if err != nil {
+		return Config{}, err
+	}
+
 	cfg := Config{
-		Mode:     Mode(strings.ToLower(strings.TrimSpace(mode))),
-		LogLevel: LogLevel(strings.ToLower(strings.TrimSpace(getenv("RELAYD_LOG_LEVEL", string(Info))))),
-		HTTPAddr: strings.TrimSpace(getenv("RELAYD_HTTP_ADDR", ":8080")),
-	}
-
-	// DatabaseURL is optional at this step (the health endpoints work without
-	// it), but an explicitly-set-but-empty value is a mistake to surface, so
-	// it is read with LookupEnv rather than defaulted away.
-	if v, ok := os.LookupEnv("RELAYD_DATABASE_URL"); ok {
-		cfg.DatabaseURL = strings.TrimSpace(v)
-		if cfg.DatabaseURL == "" {
-			return Config{}, fmt.Errorf("RELAYD_DATABASE_URL must not be empty")
-		}
-	}
-
-	cfg.DBMaxConns = defaultDBMaxConns
-	if v, ok := os.LookupEnv("RELAYD_DB_MAX_CONNS"); ok {
-		trimmed := strings.TrimSpace(v)
-		if trimmed == "" {
-			return Config{}, fmt.Errorf("RELAYD_DB_MAX_CONNS must not be empty")
-		}
-		n, err := strconv.ParseInt(trimmed, 10, 32)
-		if err != nil {
-			return Config{}, fmt.Errorf("invalid RELAYD_DB_MAX_CONNS %q: %w", trimmed, err)
-		}
-		if n < 1 {
-			return Config{}, fmt.Errorf("RELAYD_DB_MAX_CONNS must be at least 1, got %d", n)
-		}
-		cfg.DBMaxConns = int32(n)
-	}
-
-	cfg.MasterKey = ""
-	if v, ok := os.LookupEnv("RELAYD_MASTER_KEY"); ok {
-		cfg.MasterKey = strings.TrimSpace(v)
-		if cfg.MasterKey == "" {
-			return Config{}, fmt.Errorf("RELAYD_MASTER_KEY must not be empty")
-		}
+		Mode:        Mode(strings.ToLower(strings.TrimSpace(mode))),
+		LogLevel:    LogLevel(strings.ToLower(strings.TrimSpace(getenv("RELAYD_LOG_LEVEL", string(Info))))),
+		HTTPAddr:    strings.TrimSpace(getenv("RELAYD_HTTP_ADDR", ":8080")),
+		DatabaseURL: dbURL,
+		DBMaxConns:  dbMaxConns,
+		MasterKey:   masterKey,
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -117,12 +97,27 @@ func Load(modeOverride string) (Config, error) {
 	return cfg, nil
 }
 
-// defaultDBMaxConns is the pool ceiling when RELAYD_DB_MAX_CONNS is unset. It
-// is intentionally modest: Postgres connections are expensive, and the load
-// tests (a later step) will inform a better default.
-const defaultDBMaxConns int32 = 4
+// LoadAdmin reads database-only configuration for administrative subcommands.
+func LoadAdmin() (AdminConfig, error) {
+	dbURL, err := requiredEnv("RELAYD_DATABASE_URL")
+	if err != nil {
+		return AdminConfig{}, err
+	}
+	dbMaxConns, err := parseDBMaxConns()
+	if err != nil {
+		return AdminConfig{}, err
+	}
+	level := LogLevel(strings.ToLower(strings.TrimSpace(getenv("RELAYD_LOG_LEVEL", string(Info)))))
+	if err := validateLogLevel(level); err != nil {
+		return AdminConfig{}, err
+	}
+	return AdminConfig{
+		LogLevel:    level,
+		DatabaseURL: dbURL,
+		DBMaxConns:  dbMaxConns,
+	}, nil
+}
 
-// validate rejects unknown modes, log levels, and an empty listen address.
 func (c Config) validate() error {
 	switch c.Mode {
 	case ModeAPI, ModeWorker, ModeAll:
@@ -130,31 +125,69 @@ func (c Config) validate() error {
 		return fmt.Errorf("invalid mode %q: want one of api, worker, all", c.Mode)
 	}
 
-	switch c.LogLevel {
-	case Debug, Info, Warn, Error:
-	default:
-		return fmt.Errorf("invalid log level %q: want one of debug, info, warn, error", c.LogLevel)
+	if err := validateLogLevel(c.LogLevel); err != nil {
+		return err
 	}
 
 	if c.HTTPAddr == "" {
 		return fmt.Errorf("RELAYD_HTTP_ADDR must not be empty")
 	}
 
-	// Validation lives in crypto so the envelope and the config agree on what
-	// a usable key is. The value never appears in the error.
-	if c.MasterKey != "" {
-		if _, err := crypto.ParseMasterKey(c.MasterKey); err != nil {
-			return fmt.Errorf("RELAYD_MASTER_KEY: %w", err)
-		}
+	if c.DatabaseURL == "" {
+		return fmt.Errorf("RELAYD_DATABASE_URL must not be empty")
+	}
+
+	// Validation lives in crypto so the envelope and config agree on what a
+	// usable key is. The value never appears in the error.
+	if _, err := crypto.ParseMasterKey(c.MasterKey); err != nil {
+		return fmt.Errorf("RELAYD_MASTER_KEY: %w", err)
 	}
 	return nil
 }
 
+func validateLogLevel(level LogLevel) error {
+	switch level {
+	case Debug, Info, Warn, Error:
+		return nil
+	default:
+		return fmt.Errorf("invalid log level %q: want one of debug, info, warn, error", level)
+	}
+}
+
+func requiredEnv(key string) (string, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return "", fmt.Errorf("%s is required", key)
+	}
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s must not be empty", key)
+	}
+	return trimmed, nil
+}
+
+func parseDBMaxConns() (int32, error) {
+	v, ok := os.LookupEnv("RELAYD_DB_MAX_CONNS")
+	if !ok {
+		return defaultDBMaxConns, nil
+	}
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return 0, fmt.Errorf("RELAYD_DB_MAX_CONNS must not be empty")
+	}
+	n, err := strconv.ParseInt(trimmed, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid RELAYD_DB_MAX_CONNS %q: %w", trimmed, err)
+	}
+	if n < 1 {
+		return 0, fmt.Errorf("RELAYD_DB_MAX_CONNS must be at least 1, got %d", n)
+	}
+	return int32(n), nil
+}
+
 // getenv returns the trimmed environment value for key, or fallback when the
-// variable is truly unset. A variable that is set but empty or whitespace-only
-// is returned trimmed (i.e. as ""), which validation then rejects: an explicit
-// but blank value is a mistake to surface at startup, not to silently replace
-// with a default.
+// variable is truly unset. An explicit blank value is returned as "" so
+// validation rejects it instead of silently defaulting.
 func getenv(key, fallback string) string {
 	v, ok := os.LookupEnv(key)
 	if !ok {
