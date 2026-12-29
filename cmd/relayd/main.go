@@ -146,9 +146,10 @@ func runServer(args []string, stdout io.Writer) error {
 		return fmt.Errorf("init endpoint store: %w", err)
 	}
 	adapter := &apiAdapter{
-		tenants:   store.NewTenantStore(pool),
-		endpoints: endpointStore,
-		events:    store.NewEventStore(pool),
+		tenants:    store.NewTenantStore(pool),
+		endpoints:  endpointStore,
+		events:     store.NewEventStore(pool),
+		deliveries: store.NewDeliveryStore(pool),
 	}
 
 	errCh := make(chan error, 1)

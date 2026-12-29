@@ -92,6 +92,56 @@ type EventResponse struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
+// EventDetail is GET /v1/events/{id}: the ingest response plus the stored
+// payload. The payload is sensitive customer data and must never be logged.
+type EventDetail struct {
+	EventResponse
+	Payload json.RawMessage `json:"payload"`
+}
+
+// EventListResponse is the response envelope for GET /v1/events.
+type EventListResponse struct {
+	Items      []EventResponse `json:"items"`
+	NextCursor string          `json:"next_cursor,omitempty"`
+}
+
+// Delivery is the public view of a deliveries row (queue-state lease
+// columns are internal to the worker and never exposed).
+type Delivery struct {
+	ID             string     `json:"id"`
+	TenantID       string     `json:"tenant_id"`
+	EventID        string     `json:"event_id"`
+	EndpointID     string     `json:"endpoint_id"`
+	WebhookID      string     `json:"webhook_id"`
+	Status         string     `json:"status"`
+	AttemptCount   int        `json:"attempt_count"`
+	MaxAttempts    int        `json:"max_attempts"`
+	NextAttemptAt  time.Time  `json:"next_attempt_at"`
+	IsRetry        bool       `json:"is_retry"`
+	LastHTTPStatus *int       `json:"last_http_status,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	DeliveredAt    *time.Time `json:"delivered_at,omitempty"`
+}
+
+// DeliveryAttempt is one immutable audit row from delivery_attempts.
+type DeliveryAttempt struct {
+	ID              string    `json:"id"`
+	DeliveryID      string    `json:"delivery_id"`
+	AttemptNum      int       `json:"attempt_num"`
+	HTTPStatus      *int      `json:"http_status,omitempty"`
+	ErrorCode       string    `json:"error_code"`
+	ResponseSnippet string    `json:"response_snippet"`
+	LatencyMS       *int      `json:"latency_ms,omitempty"`
+	AttemptedAt     time.Time `json:"attempted_at"`
+}
+
+// DeliveryListResponse is the response envelope for GET /v1/deliveries and
+// GET /v1/events/{id}/deliveries.
+type DeliveryListResponse struct {
+	Items      []Delivery `json:"items"`
+	NextCursor string     `json:"next_cursor,omitempty"`
+}
+
 // TenantAuthenticator resolves a tenant by lowercase SHA-256 hex API key hash.
 type TenantAuthenticator interface {
 	GetTenantByAPIKeyHash(ctx context.Context, keyHash string) (Tenant, error)
@@ -107,14 +157,25 @@ type EndpointStore interface {
 	RotateEndpointSecret(ctx context.Context, tenantID, endpointID string, grace time.Duration) (Endpoint, string, error)
 }
 
-// EventStore abstracts event ingest persistence for HTTP handlers.
+// EventStore abstracts event ingest and event reads for HTTP handlers.
 type EventStore interface {
 	IngestEvent(ctx context.Context, tenantID, eventType, idempotencyKey string, payload json.RawMessage, payloadHash string) (EventResponse, bool, error)
+	GetEvent(ctx context.Context, tenantID, eventID string) (EventDetail, error)
+	ListEvents(ctx context.Context, tenantID string, limit int, cursor *EndpointCursor) ([]EventResponse, *EndpointCursor, error)
+}
+
+// DeliveryStore abstracts tenant-scoped delivery and attempt reads. It never
+// writes: queue-state transitions belong to the worker's SQL.
+type DeliveryStore interface {
+	ListDeliveries(ctx context.Context, tenantID string, limit int, cursor *EndpointCursor) ([]Delivery, *EndpointCursor, error)
+	ListEventDeliveries(ctx context.Context, tenantID, eventID string, limit int, cursor *EndpointCursor) ([]Delivery, *EndpointCursor, error)
+	ListDeliveryAttempts(ctx context.Context, tenantID, deliveryID string) ([]DeliveryAttempt, error)
 }
 
 // Deps bundles the dependencies required by control-plane routes.
 type Deps struct {
-	Tenants   TenantAuthenticator
-	Endpoints EndpointStore
-	Events    EventStore
+	Tenants    TenantAuthenticator
+	Endpoints  EndpointStore
+	Events     EventStore
+	Deliveries DeliveryStore
 }

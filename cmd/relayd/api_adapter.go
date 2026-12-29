@@ -11,16 +11,18 @@ import (
 )
 
 type apiAdapter struct {
-	tenants   *store.TenantStore
-	endpoints *store.EndpointStore
-	events    *store.EventStore
+	tenants    *store.TenantStore
+	endpoints  *store.EndpointStore
+	events     *store.EventStore
+	deliveries *store.DeliveryStore
 }
 
 func (a *apiAdapter) deps() api.Deps {
 	return api.Deps{
-		Tenants:   a,
-		Endpoints: a,
-		Events:    a,
+		Tenants:    a,
+		Endpoints:  a,
+		Events:     a,
+		Deliveries: a,
 	}
 }
 
@@ -58,11 +60,7 @@ func (a *apiAdapter) GetEndpoint(ctx context.Context, tenantID, endpointID strin
 }
 
 func (a *apiAdapter) ListEndpoints(ctx context.Context, tenantID string, limit int, cursor *api.EndpointCursor) ([]api.Endpoint, *api.EndpointCursor, error) {
-	var sc *store.EndpointCursor
-	if cursor != nil {
-		sc = &store.EndpointCursor{CreatedAt: cursor.CreatedAt, ID: cursor.ID}
-	}
-	rows, next, err := a.endpoints.List(ctx, tenantID, limit, sc)
+	rows, next, err := a.endpoints.List(ctx, tenantID, limit, toStoreCursor(cursor))
 	if err != nil {
 		return nil, nil, mapStoreErr(err)
 	}
@@ -70,11 +68,7 @@ func (a *apiAdapter) ListEndpoints(ctx context.Context, tenantID string, limit i
 	for _, r := range rows {
 		items = append(items, toAPIEndpoint(r))
 	}
-	var outNext *api.EndpointCursor
-	if next != nil {
-		outNext = &api.EndpointCursor{CreatedAt: next.CreatedAt, ID: next.ID}
-	}
-	return items, outNext, nil
+	return items, toAPICursor(next), nil
 }
 
 func (a *apiAdapter) UpdateEndpoint(ctx context.Context, tenantID, endpointID string, req api.UpdateEndpointRequest) (api.Endpoint, error) {
@@ -113,6 +107,115 @@ func (a *apiAdapter) IngestEvent(ctx context.Context, tenantID, eventType, idemp
 		IdempotencyKey: ev.IdempotencyKey,
 		CreatedAt:      ev.CreatedAt,
 	}, created, nil
+}
+
+func (a *apiAdapter) GetEvent(ctx context.Context, tenantID, eventID string) (api.EventDetail, error) {
+	ev, err := a.events.Get(ctx, tenantID, eventID)
+	if err != nil {
+		return api.EventDetail{}, mapStoreErr(err)
+	}
+	return api.EventDetail{
+		EventResponse: api.EventResponse{
+			ID:             ev.ID,
+			EventType:      ev.EventType,
+			IdempotencyKey: ev.IdempotencyKey,
+			CreatedAt:      ev.CreatedAt,
+		},
+		Payload: ev.Payload,
+	}, nil
+}
+
+func (a *apiAdapter) ListEvents(ctx context.Context, tenantID string, limit int, cursor *api.EndpointCursor) ([]api.EventResponse, *api.EndpointCursor, error) {
+	sc := toStoreCursor(cursor)
+	rows, next, err := a.events.List(ctx, tenantID, limit, sc)
+	if err != nil {
+		return nil, nil, mapStoreErr(err)
+	}
+	items := make([]api.EventResponse, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, api.EventResponse{
+			ID:             r.ID,
+			EventType:      r.EventType,
+			IdempotencyKey: r.IdempotencyKey,
+			CreatedAt:      r.CreatedAt,
+		})
+	}
+	return items, toAPICursor(next), nil
+}
+
+func (a *apiAdapter) ListDeliveries(ctx context.Context, tenantID string, limit int, cursor *api.EndpointCursor) ([]api.Delivery, *api.EndpointCursor, error) {
+	sc := toStoreCursor(cursor)
+	rows, next, err := a.deliveries.List(ctx, tenantID, limit, sc)
+	if err != nil {
+		return nil, nil, mapStoreErr(err)
+	}
+	return toAPIDeliveries(rows), toAPICursor(next), nil
+}
+
+func (a *apiAdapter) ListEventDeliveries(ctx context.Context, tenantID, eventID string, limit int, cursor *api.EndpointCursor) ([]api.Delivery, *api.EndpointCursor, error) {
+	sc := toStoreCursor(cursor)
+	rows, next, err := a.deliveries.ListByEvent(ctx, tenantID, eventID, limit, sc)
+	if err != nil {
+		return nil, nil, mapStoreErr(err)
+	}
+	return toAPIDeliveries(rows), toAPICursor(next), nil
+}
+
+func (a *apiAdapter) ListDeliveryAttempts(ctx context.Context, tenantID, deliveryID string) ([]api.DeliveryAttempt, error) {
+	rows, err := a.deliveries.ListAttempts(ctx, tenantID, deliveryID)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	out := make([]api.DeliveryAttempt, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, api.DeliveryAttempt{
+			ID:              r.ID,
+			DeliveryID:      r.DeliveryID,
+			AttemptNum:      r.AttemptNum,
+			HTTPStatus:      r.HTTPStatus,
+			ErrorCode:       r.ErrorCode,
+			ResponseSnippet: r.ResponseSnippet,
+			LatencyMS:       r.LatencyMS,
+			AttemptedAt:     r.AttemptedAt,
+		})
+	}
+	return out, nil
+}
+
+func toStoreCursor(c *api.EndpointCursor) *store.EndpointCursor {
+	if c == nil {
+		return nil
+	}
+	return &store.EndpointCursor{CreatedAt: c.CreatedAt, ID: c.ID}
+}
+
+func toAPICursor(c *store.EndpointCursor) *api.EndpointCursor {
+	if c == nil {
+		return nil
+	}
+	return &api.EndpointCursor{CreatedAt: c.CreatedAt, ID: c.ID}
+}
+
+func toAPIDeliveries(rows []store.Delivery) []api.Delivery {
+	out := make([]api.Delivery, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, api.Delivery{
+			ID:             r.ID,
+			TenantID:       r.TenantID,
+			EventID:        r.EventID,
+			EndpointID:     r.EndpointID,
+			WebhookID:      r.WebhookID,
+			Status:         r.Status,
+			AttemptCount:   r.AttemptCount,
+			MaxAttempts:    r.MaxAttempts,
+			NextAttemptAt:  r.NextAttemptAt,
+			IsRetry:        r.IsRetry,
+			LastHTTPStatus: r.LastHTTPStatus,
+			CreatedAt:      r.CreatedAt,
+			DeliveredAt:    r.DeliveredAt,
+		})
+	}
+	return out
 }
 
 func toAPIEndpoint(ep store.Endpoint) api.Endpoint {
