@@ -35,9 +35,14 @@ create no duplicate deliveries. Read APIs (`GET /v1/events`,
 `GET /v1/events/{id}`, `GET /v1/events/{id}/deliveries`,
 `GET /v1/deliveries`, `GET /v1/deliveries/{id}/attempts`) are tenant-scoped
 with keyset pagination on `(created_at DESC, id DESC)` — never OFFSET. The
-event detail includes the payload, which must never be logged. **Not yet
-landed:** the worker pool, fair `SKIP LOCKED` claim, lease reaper,
-retry/backoff scheduling, circuit breaker, DLQ, metrics, and the k6
+event detail includes the payload, which must never be logged. The
+**hardened sender** (`internal/sender`) is the outbound delivery client: it
+validates every resolved address at dial time via `net.Dialer.Control`
+(defeating DNS rebinding; private/loopback/link-local/multicast/unspecified
+rejected unless `AllowPrivateIPs`), never follows redirects, ignores
+environment proxies, and caps response-body reads. It is not yet wired into a
+worker. **Not yet landed:** the worker pool, fair `SKIP LOCKED` claim, lease
+reaper, retry/backoff scheduling, circuit breaker, DLQ, metrics, and the k6
 loadtest. Verify the current tree before assuming anything.
 
 ## Repository checks (runnable today)
