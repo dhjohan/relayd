@@ -10,14 +10,13 @@ package store_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -63,27 +62,11 @@ type testAdapter struct {
 
 // ---- helpers --------------------------------------------------------------
 
-func sha256Hex(raw []byte) string {
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
-}
-
 func assertStatus(t *testing.T, resp *http.Response, want int) {
 	t.Helper()
 	if resp.StatusCode != want {
 		body, _ := io.ReadAll(resp.Body)
 		t.Fatalf("status = %d, want %d (body: %q)", resp.StatusCode, want, string(body))
-	}
-}
-
-func requireJSON(t *testing.T, resp *http.Response, v any) {
-	t.Helper()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read body: %v", err)
-	}
-	if err := json.Unmarshal(body, v); err != nil {
-		t.Fatalf("unmarshal %q: %v", string(body), err)
 	}
 }
 
@@ -308,7 +291,7 @@ func TestEndpointCRUDAndIsolation(t *testing.T) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 	// Row still present with deleted_at set (FK target preserved).
-	var deletedAt interface{}
+	var deletedAt *time.Time
 	err = pool.QueryRow(ctx, `SELECT deleted_at FROM endpoints WHERE id = $1`, epA.ID).Scan(&deletedAt)
 	if err != nil {
 		t.Fatalf("scan deleted_at: %v", err)
@@ -336,24 +319,56 @@ func TestEndpointKeysetPagination(t *testing.T) {
 		t.Fatalf("create tenant: %v", err)
 	}
 
-	// Create 5 endpoints with staggered created_at by advancing a fake clock.
-	clk := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-	epStore, err := store.NewEndpointStore(pool, env, clk)
+	epStore, err := store.NewEndpointStore(pool, env, clock.RealClock{})
 	if err != nil {
 		t.Fatalf("NewEndpointStore(): %v", err)
 	}
-	for i := 0; i < 5; i++ {
-		clk.Advance(time.Second)
-		_, _, err := epStore.Create(ctx, tenant.ID, store.CreateEndpointInput{
+
+	const rowCount = 5
+	created := make([]store.Endpoint, 0, rowCount)
+	for i := 0; i < rowCount; i++ {
+		ep, _, err := epStore.Create(ctx, tenant.ID, store.CreateEndpointInput{
 			URL:            fmt.Sprintf("https://example.com/wh-%d", i),
 			MaxConcurrency: ptr(5),
 		})
 		if err != nil {
 			t.Fatalf("Create() #%d: %v", i, err)
 		}
+		created = append(created, ep)
 	}
 
-	// List with limit=2 → page 1.
+	// Assign deterministic created_at values in SQL, including two rows that
+	// share a timestamp so pagination must tie-break on id.
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	assigned := []time.Time{
+		base.Add(2 * time.Second),
+		base,
+		base.Add(time.Second),
+		base.Add(time.Second),
+		base.Add(3 * time.Second),
+	}
+	type expectedRow struct {
+		id        string
+		createdAt time.Time
+	}
+	want := make([]expectedRow, rowCount)
+	for i, ep := range created {
+		if _, err := pool.Exec(ctx,
+			`UPDATE endpoints SET created_at = $1 WHERE id = $2`,
+			assigned[i], ep.ID,
+		); err != nil {
+			t.Fatalf("set created_at for endpoint %d: %v", i, err)
+		}
+		want[i] = expectedRow{id: ep.ID, createdAt: assigned[i]}
+	}
+	sort.Slice(want, func(i, j int) bool {
+		if !want[i].createdAt.Equal(want[j].createdAt) {
+			return want[i].createdAt.Before(want[j].createdAt)
+		}
+		return want[i].id < want[j].id
+	})
+
+	// Page 1.
 	page1, cursor1, err := epStore.List(ctx, tenant.ID, 2, nil)
 	if err != nil {
 		t.Fatalf("List() page 1: %v", err)
@@ -364,8 +379,12 @@ func TestEndpointKeysetPagination(t *testing.T) {
 	if cursor1 == nil {
 		t.Fatal("expected next cursor on page 1")
 	}
+	if cursor1.ID != page1[1].ID || !cursor1.CreatedAt.Equal(page1[1].CreatedAt) {
+		t.Fatalf("page 1 cursor = (%q, %s), want last row (%q, %s)",
+			cursor1.ID, cursor1.CreatedAt, page1[1].ID, page1[1].CreatedAt)
+	}
 
-	// Page 2.
+	// Page 2 crosses the tied created_at pair.
 	page2, cursor2, err := epStore.List(ctx, tenant.ID, 2, cursor1)
 	if err != nil {
 		t.Fatalf("List() page 2: %v", err)
@@ -376,8 +395,12 @@ func TestEndpointKeysetPagination(t *testing.T) {
 	if cursor2 == nil {
 		t.Fatal("expected next cursor on page 2")
 	}
+	if cursor2.ID != page2[1].ID || !cursor2.CreatedAt.Equal(page2[1].CreatedAt) {
+		t.Fatalf("page 2 cursor = (%q, %s), want last row (%q, %s)",
+			cursor2.ID, cursor2.CreatedAt, page2[1].ID, page2[1].CreatedAt)
+	}
 
-	// Page 3 → last item, no cursor.
+	// Page 3 → last row, no cursor.
 	page3, cursor3, err := epStore.List(ctx, tenant.ID, 2, cursor2)
 	if err != nil {
 		t.Fatalf("List() page 3: %v", err)
@@ -389,18 +412,18 @@ func TestEndpointKeysetPagination(t *testing.T) {
 		t.Fatal("expected nil cursor on last page")
 	}
 
-	// Verify ordering: (created_at ASC, id ASC) with no duplicates/gaps.
-	allIDs := append(append([]string{}, page1[0].ID, page1[1].ID), page2[0].ID, page2[1].ID)
-	allIDs = append(allIDs, page3[0].ID)
-	if len(allIDs) != 5 {
-		t.Fatalf("expected 5 distinct ids, got %d", len(allIDs))
+	got := make([]expectedRow, 0, rowCount)
+	for _, ep := range append(append(append([]store.Endpoint{}, page1...), page2...), page3...) {
+		got = append(got, expectedRow{id: ep.ID, createdAt: ep.CreatedAt.UTC()})
 	}
-	seen := make(map[string]bool)
-	for _, id := range allIDs {
-		if seen[id] {
-			t.Fatalf("duplicate id across pages: %s", id)
+	if len(got) != rowCount {
+		t.Fatalf("got %d rows across pages, want %d", len(got), rowCount)
+	}
+	for i := range want {
+		if got[i].id != want[i].id || !got[i].createdAt.Equal(want[i].createdAt) {
+			t.Fatalf("row %d = (%q, %s), want (%q, %s) in (created_at ASC, id ASC) order",
+				i, got[i].id, got[i].createdAt, want[i].id, want[i].createdAt)
 		}
-		seen[id] = true
 	}
 }
 
@@ -524,7 +547,8 @@ func TestDualSecretRotationSignVerify(t *testing.T) {
 		t.Fatalf("previous secret = %q, want %q", secrets.Previous, secret1)
 	}
 
-	// Sign with both secrets during grace; verify with webhookverify accepting both.
+	// Sign with both secrets at the fake clock's current time during grace;
+	// verify with webhookverify accepting both and using the same clock.
 	signer1, err := crypto.NewSigner(secret1)
 	if err != nil {
 		t.Fatalf("NewSigner(secret1): %v", err)
@@ -535,7 +559,7 @@ func TestDualSecretRotationSignVerify(t *testing.T) {
 	}
 	webhookID := "wh_" + canonicalID // no dots — crypto.Signer rejects '.'
 	payload := []byte(`{"order_id":"ord_1"}`)
-	ts := time.Now()
+	ts := clk.Now()
 
 	tok1, err := signer1.Signature(webhookID, ts, payload)
 	if err != nil {
@@ -546,17 +570,28 @@ func TestDualSecretRotationSignVerify(t *testing.T) {
 		t.Fatalf("Signer(secret2).Signature(): %v", err)
 	}
 
-	// Build the Standard Webhooks header map and verify during grace window.
+	// Build the Standard Webhooks header map (current signature first) and
+	// verify during the grace window.
 	hdr := http.Header{}
 	hdr.Set(crypto.HeaderID, webhookID)
 	hdr.Set(crypto.HeaderTimestamp, fmt.Sprintf("%d", ts.Unix()))
-	hdr.Set(crypto.HeaderSignature, crypto.SignatureHeader(tok1, tok2))
+	hdr.Set(crypto.HeaderSignature, crypto.SignatureHeader(tok2, tok1))
 	verifier, err := webhookverify.New(secrets.Current, secrets.Previous)
 	if err != nil {
 		t.Fatalf("webhookverify.New(): %v", err)
 	}
+	webhookverify.WithClock(clk.Now)(verifier)
 	if err := verifier.VerifyHTTP(hdr, payload); err != nil {
 		t.Fatalf("VerifyHTTP() during grace: %v", err)
+	}
+
+	// The previous secret alone must also verify during the grace window.
+	hdrPrev := http.Header{}
+	hdrPrev.Set(crypto.HeaderID, webhookID)
+	hdrPrev.Set(crypto.HeaderTimestamp, fmt.Sprintf("%d", ts.Unix()))
+	hdrPrev.Set(crypto.HeaderSignature, tok1)
+	if err := verifier.VerifyHTTP(hdrPrev, payload); err != nil {
+		t.Fatalf("VerifyHTTP() with previous secret during grace: %v", err)
 	}
 
 	// After grace expires: OpenSecrets returns only secret2.
@@ -572,27 +607,40 @@ func TestDualSecretRotationSignVerify(t *testing.T) {
 		t.Fatal("expected no previous secret after grace window")
 	}
 
-	// webhookverify with only current secret accepts secret2, rejects secret1.
+	// webhookverify with only the current secret accepts secret2, rejects secret1.
 	verifierCurrent, err := webhookverify.New(secrets2.Current)
 	if err != nil {
 		t.Fatalf("webhookverify.New(): %v", err)
 	}
+	webhookverify.WithClock(clk.Now)(verifierCurrent)
 
-	// Header with only the old (tok1) signature should be rejected.
+	// Sign fresh attempts at the post-grace clock so rejection is due to the
+	// secret, not the verifier's timestamp tolerance.
+	tsAfter := clk.Now()
+	tok1After, err := signer1.Signature(webhookID, tsAfter, payload)
+	if err != nil {
+		t.Fatalf("Signer(secret1).Signature() after grace: %v", err)
+	}
+	tok2After, err := signer2.Signature(webhookID, tsAfter, payload)
+	if err != nil {
+		t.Fatalf("Signer(secret2).Signature() after grace: %v", err)
+	}
+
+	// Header with only the old signature should fail to match any secret.
 	hdrOld := http.Header{}
 	hdrOld.Set(crypto.HeaderID, webhookID)
-	hdrOld.Set(crypto.HeaderTimestamp, fmt.Sprintf("%d", ts.Unix()))
-	hdrOld.Set(crypto.HeaderSignature, tok1)
-	if err := verifierCurrent.VerifyHTTP(hdrOld, payload); err == nil {
-		t.Fatal("expected verification failure with old signature after grace")
+	hdrOld.Set(crypto.HeaderTimestamp, fmt.Sprintf("%d", tsAfter.Unix()))
+	hdrOld.Set(crypto.HeaderSignature, tok1After)
+	err = verifierCurrent.VerifyHTTP(hdrOld, payload)
+	if !errors.Is(err, webhookverify.ErrNoMatchingSignature) {
+		t.Fatalf("VerifyHTTP() with old signature after grace: err = %v, want ErrNoMatchingSignature", err)
 	}
 
 	// Signature from secret2 alone should verify.
-	tok2Only, _ := signer2.Signature(webhookID, ts, payload)
 	hdrNew := http.Header{}
 	hdrNew.Set(crypto.HeaderID, webhookID)
-	hdrNew.Set(crypto.HeaderTimestamp, fmt.Sprintf("%d", ts.Unix()))
-	hdrNew.Set(crypto.HeaderSignature, tok2Only)
+	hdrNew.Set(crypto.HeaderTimestamp, fmt.Sprintf("%d", tsAfter.Unix()))
+	hdrNew.Set(crypto.HeaderSignature, tok2After)
 	if err := verifierCurrent.VerifyHTTP(hdrNew, payload); err != nil {
 		t.Fatalf("VerifyHTTP() with current secret only: %v", err)
 	}
@@ -615,13 +663,12 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create tenant: %v", err)
 	}
-	ep, _, err := epStore.Create(ctx, tenant.ID, store.CreateEndpointInput{
+	_, _, err = epStore.Create(ctx, tenant.ID, store.CreateEndpointInput{
 		URL: "https://example.com/wh",
 	})
 	if err != nil {
 		t.Fatalf("create endpoint: %v", err)
 	}
-	_ = ep
 
 	// Inline adapter wrapping store types for the control-plane router.
 	a := &testAdapter{
@@ -645,6 +692,7 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 	var wg sync.WaitGroup
 	statuses := make([]int, n)
 	ids := make([]string, n)
+	errs := make([]error, n)
 	var mu sync.Mutex
 
 	for i := 0; i < n; i++ {
@@ -652,29 +700,35 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			req, err := http.NewRequest("POST", srv.URL+"/v1/events", strings.NewReader(body))
-			if err != nil {
+			req, reqErr := http.NewRequest("POST", srv.URL+"/v1/events", strings.NewReader(body))
+			if reqErr != nil {
 				mu.Lock()
 				statuses[idx] = -1
+				errs[idx] = fmt.Errorf("NewRequest: %w", reqErr)
 				mu.Unlock()
 				return
 			}
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 			req.Header.Set("Idempotency-Key", idemKey)
 			req.Header.Set("Content-Type", "application/json")
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
+			resp, doErr := http.DefaultClient.Do(req)
+			if doErr != nil {
 				mu.Lock()
 				statuses[idx] = -1
+				errs[idx] = fmt.Errorf("Do: %w", doErr)
 				mu.Unlock()
 				return
 			}
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
+			var ev api.EventResponse
+			decodeErr := json.NewDecoder(resp.Body).Decode(&ev)
 			mu.Lock()
 			statuses[idx] = resp.StatusCode
-			var ev api.EventResponse
-			_ = json.NewDecoder(resp.Body).Decode(&ev)
-			ids[idx] = ev.ID
+			if decodeErr != nil {
+				errs[idx] = fmt.Errorf("decode: %w", decodeErr)
+			} else {
+				ids[idx] = ev.ID
+			}
 			mu.Unlock()
 		}(i)
 	}
@@ -685,6 +739,9 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 	okCount := 0
 	firstID := ""
 	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("goroutine %d: %v", i, errs[i])
+		}
 		switch statuses[i] {
 		case http.StatusAccepted:
 			accepted++
@@ -693,12 +750,13 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 		default:
 			t.Fatalf("unexpected status %d for goroutine %d", statuses[i], i)
 		}
-		if ids[i] != "" {
-			if firstID == "" {
-				firstID = ids[i]
-			} else if ids[i] != firstID {
-				t.Fatalf("goroutine %d id = %q, want %q", i, ids[i], firstID)
-			}
+		if ids[i] == "" {
+			t.Fatalf("goroutine %d returned empty event id", i)
+		}
+		if firstID == "" {
+			firstID = ids[i]
+		} else if ids[i] != firstID {
+			t.Fatalf("goroutine %d id = %q, want %q", i, ids[i], firstID)
 		}
 	}
 	if accepted != 1 {
@@ -731,7 +789,7 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST conflict: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	assertStatus(t, resp, http.StatusConflict)
 
 	// Event count still 1.
@@ -744,14 +802,26 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 	}
 }
 
-// ensure webhookverify import is used.
-var _ = webhookverify.New
-
 // testAdapter wraps store types to satisfy the api interfaces for the control-plane router.
+func mapTestStoreErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, store.ErrNotFound):
+		return api.ErrNotFound
+	case errors.Is(err, store.ErrInvalidInput):
+		return api.ErrInvalidInput
+	case errors.Is(err, store.ErrIdempotencyConflict):
+		return api.ErrIdempotencyConflict
+	default:
+		return err
+	}
+}
+
 func (a *testAdapter) GetTenantByAPIKeyHash(ctx context.Context, keyHash string) (api.Tenant, error) {
 	t, err := a.tenants.GetByAPIKeyHash(ctx, keyHash)
 	if err != nil {
-		return api.Tenant{}, err
+		return api.Tenant{}, mapTestStoreErr(err)
 	}
 	return api.Tenant{ID: t.ID, Name: t.Name, APIKeyHash: t.APIKeyHash}, nil
 }
@@ -764,7 +834,7 @@ func (a *testAdapter) CreateEndpoint(ctx context.Context, tenantID string, req a
 		Enabled:        req.Enabled,
 	})
 	if err != nil {
-		return api.Endpoint{}, "", err
+		return api.Endpoint{}, "", mapTestStoreErr(err)
 	}
 	return toAPIEndpoint(ep), secret, nil
 }
@@ -772,7 +842,7 @@ func (a *testAdapter) CreateEndpoint(ctx context.Context, tenantID string, req a
 func (a *testAdapter) GetEndpoint(ctx context.Context, tenantID, endpointID string) (api.Endpoint, error) {
 	ep, err := a.endpoints.Get(ctx, tenantID, endpointID)
 	if err != nil {
-		return api.Endpoint{}, err
+		return api.Endpoint{}, mapTestStoreErr(err)
 	}
 	return toAPIEndpoint(ep), nil
 }
@@ -784,7 +854,7 @@ func (a *testAdapter) ListEndpoints(ctx context.Context, tenantID string, limit 
 	}
 	rows, next, err := a.endpoints.List(ctx, tenantID, limit, sc)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, mapTestStoreErr(err)
 	}
 	items := make([]api.Endpoint, 0, len(rows))
 	for _, r := range rows {
@@ -805,19 +875,19 @@ func (a *testAdapter) UpdateEndpoint(ctx context.Context, tenantID, endpointID s
 		Enabled:        req.Enabled,
 	})
 	if err != nil {
-		return api.Endpoint{}, err
+		return api.Endpoint{}, mapTestStoreErr(err)
 	}
 	return toAPIEndpoint(ep), nil
 }
 
 func (a *testAdapter) DeleteEndpoint(ctx context.Context, tenantID, endpointID string) error {
-	return a.endpoints.Delete(ctx, tenantID, endpointID)
+	return mapTestStoreErr(a.endpoints.Delete(ctx, tenantID, endpointID))
 }
 
 func (a *testAdapter) RotateEndpointSecret(ctx context.Context, tenantID, endpointID string, grace time.Duration) (api.Endpoint, string, error) {
 	ep, secret, err := a.endpoints.RotateSecret(ctx, tenantID, endpointID, grace)
 	if err != nil {
-		return api.Endpoint{}, "", err
+		return api.Endpoint{}, "", mapTestStoreErr(err)
 	}
 	return toAPIEndpoint(ep), secret, nil
 }
@@ -825,10 +895,7 @@ func (a *testAdapter) RotateEndpointSecret(ctx context.Context, tenantID, endpoi
 func (a *testAdapter) IngestEvent(ctx context.Context, tenantID, eventType, idempotencyKey string, payload json.RawMessage, payloadHash string) (api.EventResponse, bool, error) {
 	ev, created, err := a.events.Ingest(ctx, tenantID, eventType, idempotencyKey, payload, payloadHash)
 	if err != nil {
-		if errors.Is(err, store.ErrIdempotencyConflict) {
-			return api.EventResponse{}, false, api.ErrIdempotencyConflict
-		}
-		return api.EventResponse{}, false, err
+		return api.EventResponse{}, false, mapTestStoreErr(err)
 	}
 	return api.EventResponse{
 		ID:             ev.ID,

@@ -13,20 +13,25 @@ public. Never commit secrets, tokens, private URLs, or local machine paths.
 
 ## Current state (read before acting)
 
-The Go module exists (`github.com/dhjohan/relayd`, Go 1.27.5 pinned in
-`go.mod`) with a CLI skeleton (`--mode api|worker|all`, JSON `slog` logging,
-graceful shutdown, `/healthz` + `/readyz`) and the **database layer**:
-goose migrations applied at startup (embedded `migrations/`, serialized
-across replicas with a Postgres session advisory lock), a `pgxpool`
-connection pool, and a `/readyz` that pings the pool when `RELAYD_DATABASE_URL`
-is set (unset = health endpoints only, for now). The **webhook signing
-primitives** exist too: `internal/crypto` (AES-256-GCM envelope bound to the
-endpoint id, Standard Webhooks `v1` signer) and the public
-`pkg/webhookverify`; neither is wired into a handler yet, and
-`RELAYD_MASTER_KEY` is optional until the control-plane API stores endpoints.
-The **worker pool, fair `SKIP LOCKED` claim, and lease reaper have not landed
-yet** — they come in later steps. Verify the current tree before assuming
-anything.
+The Go module (`github.com/dhjohan/relayd`, Go 1.27.5 pinned in `go.mod`)
+provides the `relayd` server (`--mode api|worker|all`, JSON `slog` logging,
+graceful shutdown, `/healthz` + `/readyz`) and `relayd admin create-tenant`
+for one-time tenant API-key provisioning. Server modes require both
+`RELAYD_DATABASE_URL` and `RELAYD_MASTER_KEY` at startup. The **database
+layer** applies embedded goose migrations at startup (serialized across
+replicas with a Postgres session advisory lock), owns a `pgxpool` connection
+pool, and backs `/readyz` with a pool ping. `internal/store` holds tenant,
+endpoint, and idempotent event-ingest persistence; `internal/crypto`
+provides the AES-256-GCM envelope bound to the endpoint UUID and the
+Standard Webhooks `v1` signer; `pkg/webhookverify` is the public verifier.
+The **control-plane API** (`internal/api`) exposes Bearer-authenticated
+`/v1/endpoints` CRUD, endpoint secret rotation with a grace window, and
+`POST /v1/events` with per-tenant idempotency. Plaintext endpoint secrets are
+returned exactly once on create/rotate and never read back. **Not yet
+landed:** transactional event fan-out into deliveries, delivery/attempt read
+APIs, the worker pool, fair `SKIP LOCKED` claim, lease reaper, retry/backoff
+scheduling, circuit breaker, DLQ, metrics, and the k6 loadtest. Verify the
+current tree before assuming anything.
 
 ## Repository checks (runnable today)
 
