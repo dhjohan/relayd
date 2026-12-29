@@ -37,8 +37,9 @@ func NewControlPlaneRouter(ready Readiness, deps Deps) http.Handler {
 	mux := newHealthMux(ready)
 
 	h := &apiHandlers{
-		endpoints: deps.Endpoints,
-		events:    deps.Events,
+		endpoints:  deps.Endpoints,
+		events:     deps.Events,
+		deliveries: deps.Deliveries,
 	}
 	auth := requireAuth(deps.Tenants)
 
@@ -50,6 +51,11 @@ func NewControlPlaneRouter(ready Readiness, deps Deps) http.Handler {
 	v1.HandleFunc("DELETE /v1/endpoints/{id}", h.deleteEndpoint)
 	v1.HandleFunc("POST /v1/endpoints/{id}/rotate-secret", h.rotateEndpointSecret)
 	v1.HandleFunc("POST /v1/events", h.ingestEvent)
+	v1.HandleFunc("GET /v1/events", h.listEvents)
+	v1.HandleFunc("GET /v1/events/{id}", h.getEvent)
+	v1.HandleFunc("GET /v1/events/{id}/deliveries", h.listEventDeliveries)
+	v1.HandleFunc("GET /v1/deliveries", h.listDeliveries)
+	v1.HandleFunc("GET /v1/deliveries/{id}/attempts", h.listDeliveryAttempts)
 
 	mux.Handle("/v1/", auth(v1))
 	return withBodyLimit(mux)

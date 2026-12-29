@@ -17,13 +17,14 @@ const (
 	maxIdempotencyKeyBytes = 255
 	maxEventTypeBytes      = 255
 	maxRotationGraceSec    = 7 * 24 * 60 * 60 // 7 days
-	defaultEndpointLimit   = 50
-	maxEndpointLimit       = 100
+	defaultListLimit       = 50
+	maxListLimit           = 100
 )
 
 type apiHandlers struct {
-	endpoints EndpointStore
-	events    EventStore
+	endpoints  EndpointStore
+	events     EventStore
+	deliveries DeliveryStore
 }
 
 func (h *apiHandlers) createEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -60,24 +61,9 @@ func (h *apiHandlers) listEndpoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit := defaultEndpointLimit
-	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
-		n, err := strconv.Atoi(rawLimit)
-		if err != nil || n < 1 || n > maxEndpointLimit {
-			writeError(w, http.StatusBadRequest, "limit must be an integer between 1 and 100")
-			return
-		}
-		limit = n
-	}
-
-	var cursor *EndpointCursor
-	if rawCursor := strings.TrimSpace(r.URL.Query().Get("cursor")); rawCursor != "" {
-		c, err := decodeCursor(rawCursor)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid cursor")
-			return
-		}
-		cursor = c
+	limit, cursor, ok := parsePagination(w, r)
+	if !ok {
+		return
 	}
 
 	items, next, err := h.endpoints.ListEndpoints(r.Context(), tenantID, limit, cursor)
@@ -238,6 +224,145 @@ func (h *apiHandlers) ingestEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, ev)
+}
+
+func (h *apiHandlers) listEvents(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := tenantIDFromContext(r.Context())
+	if !ok {
+		writeUnauthorized(w)
+		return
+	}
+
+	limit, cursor, ok := parsePagination(w, r)
+	if !ok {
+		return
+	}
+
+	items, next, err := h.events.ListEvents(r.Context(), tenantID, limit, cursor)
+	if err != nil {
+		handleStoreError(w, "list events", err)
+		return
+	}
+	if items == nil {
+		items = []EventResponse{}
+	}
+	resp := EventListResponse{Items: items}
+	if next != nil {
+		resp.NextCursor = encodeCursor(*next)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *apiHandlers) getEvent(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := tenantIDFromContext(r.Context())
+	if !ok {
+		writeUnauthorized(w)
+		return
+	}
+
+	detail, err := h.events.GetEvent(r.Context(), tenantID, r.PathValue("id"))
+	if err != nil {
+		handleStoreError(w, "get event", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (h *apiHandlers) listEventDeliveries(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := tenantIDFromContext(r.Context())
+	if !ok {
+		writeUnauthorized(w)
+		return
+	}
+
+	limit, cursor, ok := parsePagination(w, r)
+	if !ok {
+		return
+	}
+
+	items, next, err := h.deliveries.ListEventDeliveries(r.Context(), tenantID, r.PathValue("id"), limit, cursor)
+	if err != nil {
+		handleStoreError(w, "list event deliveries", err)
+		return
+	}
+	if items == nil {
+		items = []Delivery{}
+	}
+	resp := DeliveryListResponse{Items: items}
+	if next != nil {
+		resp.NextCursor = encodeCursor(*next)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *apiHandlers) listDeliveries(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := tenantIDFromContext(r.Context())
+	if !ok {
+		writeUnauthorized(w)
+		return
+	}
+
+	limit, cursor, ok := parsePagination(w, r)
+	if !ok {
+		return
+	}
+
+	items, next, err := h.deliveries.ListDeliveries(r.Context(), tenantID, limit, cursor)
+	if err != nil {
+		handleStoreError(w, "list deliveries", err)
+		return
+	}
+	if items == nil {
+		items = []Delivery{}
+	}
+	resp := DeliveryListResponse{Items: items}
+	if next != nil {
+		resp.NextCursor = encodeCursor(*next)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *apiHandlers) listDeliveryAttempts(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := tenantIDFromContext(r.Context())
+	if !ok {
+		writeUnauthorized(w)
+		return
+	}
+
+	attempts, err := h.deliveries.ListDeliveryAttempts(r.Context(), tenantID, r.PathValue("id"))
+	if err != nil {
+		handleStoreError(w, "list delivery attempts", err)
+		return
+	}
+	if attempts == nil {
+		attempts = []DeliveryAttempt{}
+	}
+	writeJSON(w, http.StatusOK, attempts)
+}
+
+// parsePagination validates the shared limit/cursor query parameters and
+// returns them; it writes the 400 response and returns false when invalid.
+func parsePagination(w http.ResponseWriter, r *http.Request) (int, *EndpointCursor, bool) {
+	limit := defaultListLimit
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 || n > maxListLimit {
+			writeError(w, http.StatusBadRequest, "limit must be an integer between 1 and 100")
+			return 0, nil, false
+		}
+		limit = n
+	}
+
+	var cursor *EndpointCursor
+	if rawCursor := strings.TrimSpace(r.URL.Query().Get("cursor")); rawCursor != "" {
+		c, err := decodeCursor(rawCursor)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid cursor")
+			return 0, nil, false
+		}
+		cursor = c
+	}
+	return limit, cursor, true
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {

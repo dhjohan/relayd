@@ -27,11 +27,18 @@ Standard Webhooks `v1` signer; `pkg/webhookverify` is the public verifier.
 The **control-plane API** (`internal/api`) exposes Bearer-authenticated
 `/v1/endpoints` CRUD, endpoint secret rotation with a grace window, and
 `POST /v1/events` with per-tenant idempotency. Plaintext endpoint secrets are
-returned exactly once on create/rotate and never read back. **Not yet
-landed:** transactional event fan-out into deliveries, delivery/attempt read
-APIs, the worker pool, fair `SKIP LOCKED` claim, lease reaper, retry/backoff
-scheduling, circuit breaker, DLQ, metrics, and the k6 loadtest. Verify the
-current tree before assuming anything.
+returned exactly once on create/rotate and never read back. Event ingest is a
+**transactional outbox**: a new event row and its fan-out into one delivery
+per subscribed endpoint (empty `event_types` = all types; disabled and
+soft-deleted endpoints are skipped) commit together, and idempotent replays
+create no duplicate deliveries. Read APIs (`GET /v1/events`,
+`GET /v1/events/{id}`, `GET /v1/events/{id}/deliveries`,
+`GET /v1/deliveries`, `GET /v1/deliveries/{id}/attempts`) are tenant-scoped
+with keyset pagination on `(created_at DESC, id DESC)` — never OFFSET. The
+event detail includes the payload, which must never be logged. **Not yet
+landed:** the worker pool, fair `SKIP LOCKED` claim, lease reaper,
+retry/backoff scheduling, circuit breaker, DLQ, metrics, and the k6
+loadtest. Verify the current tree before assuming anything.
 
 ## Repository checks (runnable today)
 

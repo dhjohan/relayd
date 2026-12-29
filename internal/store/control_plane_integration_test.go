@@ -55,9 +55,10 @@ func (c *fakeClock) Advance(d time.Duration) {
 
 // testAdapter wraps store types to satisfy the api interfaces for the control-plane router.
 type testAdapter struct {
-	tenants   *store.TenantStore
-	endpoints *store.EndpointStore
-	events    *store.EventStore
+	tenants    *store.TenantStore
+	endpoints  *store.EndpointStore
+	events     *store.EventStore
+	deliveries *store.DeliveryStore
 }
 
 // ---- helpers --------------------------------------------------------------
@@ -672,14 +673,16 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 
 	// Inline adapter wrapping store types for the control-plane router.
 	a := &testAdapter{
-		tenants:   tenantStore,
-		endpoints: epStore,
-		events:    eventStore,
+		tenants:    tenantStore,
+		endpoints:  epStore,
+		events:     eventStore,
+		deliveries: store.NewDeliveryStore(pool),
 	}
 	router := api.NewControlPlaneRouter(store.Readiness(pool), api.Deps{
-		Tenants:   a,
-		Endpoints: a,
-		Events:    a,
+		Tenants:    a,
+		Endpoints:  a,
+		Events:     a,
+		Deliveries: a,
 	})
 	srv := httptest.NewServer(router)
 	defer srv.Close()
@@ -774,6 +777,16 @@ func TestConcurrentIdempotentIngest(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("events count = %d, want 1", count)
+	}
+
+	// Fan-out created exactly 1 delivery for the single wildcard endpoint,
+	// and replays created no duplicates.
+	err = pool.QueryRow(ctx, `SELECT count(*) FROM deliveries`).Scan(&count)
+	if err != nil {
+		t.Fatalf("count deliveries: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("deliveries count = %d, want 1", count)
 	}
 
 	// Same key + different body → 409.
@@ -903,6 +916,126 @@ func (a *testAdapter) IngestEvent(ctx context.Context, tenantID, eventType, idem
 		IdempotencyKey: ev.IdempotencyKey,
 		CreatedAt:      ev.CreatedAt,
 	}, created, nil
+}
+
+func (a *testAdapter) GetEvent(ctx context.Context, tenantID, eventID string) (api.EventDetail, error) {
+	ev, err := a.events.Get(ctx, tenantID, eventID)
+	if err != nil {
+		return api.EventDetail{}, mapTestStoreErr(err)
+	}
+	return api.EventDetail{
+		EventResponse: api.EventResponse{
+			ID:             ev.ID,
+			EventType:      ev.EventType,
+			IdempotencyKey: ev.IdempotencyKey,
+			CreatedAt:      ev.CreatedAt,
+		},
+		Payload: ev.Payload,
+	}, nil
+}
+
+func (a *testAdapter) ListEvents(ctx context.Context, tenantID string, limit int, cursor *api.EndpointCursor) ([]api.EventResponse, *api.EndpointCursor, error) {
+	var sc *store.EndpointCursor
+	if cursor != nil {
+		sc = &store.EndpointCursor{CreatedAt: cursor.CreatedAt, ID: cursor.ID}
+	}
+	rows, next, err := a.events.List(ctx, tenantID, limit, sc)
+	if err != nil {
+		return nil, nil, mapTestStoreErr(err)
+	}
+	items := make([]api.EventResponse, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, api.EventResponse{
+			ID:             r.ID,
+			EventType:      r.EventType,
+			IdempotencyKey: r.IdempotencyKey,
+			CreatedAt:      r.CreatedAt,
+		})
+	}
+	var outNext *api.EndpointCursor
+	if next != nil {
+		outNext = &api.EndpointCursor{CreatedAt: next.CreatedAt, ID: next.ID}
+	}
+	return items, outNext, nil
+}
+
+func (a *testAdapter) ListDeliveries(ctx context.Context, tenantID string, limit int, cursor *api.EndpointCursor) ([]api.Delivery, *api.EndpointCursor, error) {
+	var sc *store.EndpointCursor
+	if cursor != nil {
+		sc = &store.EndpointCursor{CreatedAt: cursor.CreatedAt, ID: cursor.ID}
+	}
+	rows, next, err := a.deliveries.List(ctx, tenantID, limit, sc)
+	if err != nil {
+		return nil, nil, mapTestStoreErr(err)
+	}
+	items := make([]api.Delivery, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, toAPITestDelivery(r))
+	}
+	var outNext *api.EndpointCursor
+	if next != nil {
+		outNext = &api.EndpointCursor{CreatedAt: next.CreatedAt, ID: next.ID}
+	}
+	return items, outNext, nil
+}
+
+func (a *testAdapter) ListEventDeliveries(ctx context.Context, tenantID, eventID string, limit int, cursor *api.EndpointCursor) ([]api.Delivery, *api.EndpointCursor, error) {
+	var sc *store.EndpointCursor
+	if cursor != nil {
+		sc = &store.EndpointCursor{CreatedAt: cursor.CreatedAt, ID: cursor.ID}
+	}
+	rows, next, err := a.deliveries.ListByEvent(ctx, tenantID, eventID, limit, sc)
+	if err != nil {
+		return nil, nil, mapTestStoreErr(err)
+	}
+	items := make([]api.Delivery, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, toAPITestDelivery(r))
+	}
+	var outNext *api.EndpointCursor
+	if next != nil {
+		outNext = &api.EndpointCursor{CreatedAt: next.CreatedAt, ID: next.ID}
+	}
+	return items, outNext, nil
+}
+
+func (a *testAdapter) ListDeliveryAttempts(ctx context.Context, tenantID, deliveryID string) ([]api.DeliveryAttempt, error) {
+	rows, err := a.deliveries.ListAttempts(ctx, tenantID, deliveryID)
+	if err != nil {
+		return nil, mapTestStoreErr(err)
+	}
+	items := make([]api.DeliveryAttempt, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, api.DeliveryAttempt{
+			ID:              r.ID,
+			DeliveryID:      r.DeliveryID,
+			AttemptNum:      r.AttemptNum,
+			HTTPStatus:      r.HTTPStatus,
+			ErrorCode:       r.ErrorCode,
+			ResponseSnippet: r.ResponseSnippet,
+			LatencyMS:       r.LatencyMS,
+			AttemptedAt:     r.AttemptedAt,
+		})
+	}
+	return items, nil
+}
+
+func toAPITestDelivery(r store.Delivery) api.Delivery {
+	return api.Delivery{
+		ID:             r.ID,
+		TenantID:       r.TenantID,
+		EventID:        r.EventID,
+		EndpointID:     r.EndpointID,
+		WebhookID:      r.WebhookID,
+		Status:         r.Status,
+		AttemptCount:   r.AttemptCount,
+		MaxAttempts:    r.MaxAttempts,
+		NextAttemptAt:  r.NextAttemptAt,
+		IsRetry:        r.IsRetry,
+		LastHTTPStatus: r.LastHTTPStatus,
+		CreatedAt:      r.CreatedAt,
+		DeliveredAt:    r.DeliveredAt,
+	}
 }
 
 func toAPIEndpoint(ep store.Endpoint) api.Endpoint {
