@@ -1,9 +1,3 @@
-// Package store owns relayd's Postgres access: the application connection
-// pool, the goose migration runner, and the readiness probe.
-//
-// Per AGENTS.md, queue state transitions (pending/processing/delivered/
-// dead_letter, circuit states) happen only via SQL defined here; no
-// ad-hoc UPDATEs elsewhere.
 package store
 
 import (

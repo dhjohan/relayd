@@ -17,10 +17,10 @@ import (
 	"time"
 
 	"github.com/dhjohan/relayd/internal/api"
+	"github.com/dhjohan/relayd/internal/crypto"
 )
 
 const (
-	testDSN      = "postgres://localhost:5432/relayd?sslmode=disable"
 	testTenantID = "11111111-1111-1111-1111-111111111111"
 	testTenant2  = "22222222-2222-2222-2222-222222222222"
 )
@@ -85,7 +85,7 @@ func (f *fakeEndpointStore) CreateEndpoint(ctx context.Context, tenantID string,
 		ep.MaxConcurrency = *req.MaxConcurrency
 	}
 	f.endpoints[id] = ep
-	return ep, "whsec_" + base64.StdEncoding.EncodeToString([]byte("test-secret-"+id)), nil
+	return ep, crypto.SecretPrefix + base64.StdEncoding.EncodeToString([]byte("test-secret-"+id)), nil
 }
 
 func (f *fakeEndpointStore) GetEndpoint(ctx context.Context, tenantID, endpointID string) (api.Endpoint, error) {
@@ -155,7 +155,7 @@ func (f *fakeEndpointStore) RotateEndpointSecret(ctx context.Context, tenantID, 
 	if !ok || ep.TenantID != tenantID {
 		return api.Endpoint{}, "", api.ErrNotFound
 	}
-	newSecret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("rotated-"+endpointID))
+	newSecret := crypto.SecretPrefix + base64.StdEncoding.EncodeToString([]byte("rotated-"+endpointID))
 	f.endpoints[endpointID] = ep
 	return ep, newSecret, nil
 }
@@ -240,10 +240,6 @@ func sha256Hex(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func makeAuthToken() string {
-	return "sk_test_" + strings.Repeat("a", 40)
-}
-
 func hashOfToken(token string) string {
 	return sha256Hex([]byte(token))
 }
@@ -288,25 +284,6 @@ func sortEndpoints(eps []api.Endpoint) {
 }
 
 // ---- tests ---------------------------------------------------------------
-
-func TestDebugHashMatch(t *testing.T) {
-	token := makeAuthToken()
-	stored := hashOfToken(token)
-	computed := sha256Hex([]byte(token))
-	if stored != computed {
-		t.Fatal("hash mismatch!")
-	}
-
-	ts := newFakeTenantStore()
-	ts.Add(stored, api.Tenant{ID: testTenantID, Name: "acme"})
-	got, err := ts.GetTenantByAPIKeyHash(context.Background(), computed)
-	if err != nil {
-		t.Fatalf("lookup failed: %v", err)
-	}
-	if got.ID != testTenantID {
-		t.Fatalf("wrong tenant: %s", got.ID)
-	}
-}
 
 func TestHealthRoutesUnauthenticated(t *testing.T) {
 	handler := newTestRouter(t, nil, nil, nil)
@@ -400,10 +377,38 @@ func TestCreateEndpointReturnsSecretAndOmitsItOnRead(t *testing.T) {
 		map[string]string{"Authorization": "Bearer " + token})
 	assertStatus(t, w2, http.StatusOK)
 	assertNotContains(t, w2.Body.String(), "\"secret\"")
+	assertNotContains(t, w2.Body.String(), created.Secret)
 
 	var fetched api.Endpoint
 	if err := json.Unmarshal(w2.Body.Bytes(), &fetched); err != nil {
 		t.Fatalf("unmarshal GET: %v", err)
+	}
+
+	// List must NOT include the secret.
+	w3 := doReq(t, handler, "GET", "/v1/endpoints", nil,
+		map[string]string{"Authorization": "Bearer " + token})
+	assertStatus(t, w3, http.StatusOK)
+	assertNotContains(t, w3.Body.String(), "\"secret\"")
+	assertNotContains(t, w3.Body.String(), created.Secret)
+
+	var list api.EndpointListResponse
+	requireJSON(t, w3, &list)
+	if len(list.Items) != 1 || list.Items[0].ID != created.ID {
+		t.Fatalf("list items = %+v, want only endpoint %q", list.Items, created.ID)
+	}
+
+	// PATCH must NOT include the secret.
+	w4 := doReq(t, handler, "PATCH", "/v1/endpoints/"+created.ID,
+		strings.NewReader(`{"max_concurrency":4}`),
+		map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+	assertStatus(t, w4, http.StatusOK)
+	assertNotContains(t, w4.Body.String(), "\"secret\"")
+	assertNotContains(t, w4.Body.String(), created.Secret)
+
+	var patched api.Endpoint
+	requireJSON(t, w4, &patched)
+	if patched.MaxConcurrency != 4 {
+		t.Fatalf("patched max_concurrency = %d, want 4", patched.MaxConcurrency)
 	}
 }
 
@@ -462,6 +467,24 @@ func TestIngestDecisionMatrix(t *testing.T) {
 	w := doReq(t, handler, "POST", "/v1/events",
 		strings.NewReader(`{"event_type":"x","payload":{}}`),
 		map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+	assertStatus(t, w, http.StatusBadRequest)
+
+	// Whitespace-only Idempotency-Key → 400
+	w = doReq(t, handler, "POST", "/v1/events",
+		strings.NewReader(`{"event_type":"x","payload":{}}`),
+		map[string]string{"Authorization": "Bearer " + token, "Idempotency-Key": "   ", "Content-Type": "application/json"})
+	assertStatus(t, w, http.StatusBadRequest)
+
+	// Unknown JSON field → 400
+	w = doReq(t, handler, "POST", "/v1/events",
+		strings.NewReader(`{"event_type":"x","payload":{},"unexpected":true}`),
+		map[string]string{"Authorization": "Bearer " + token, "Idempotency-Key": idemKey, "Content-Type": "application/json"})
+	assertStatus(t, w, http.StatusBadRequest)
+
+	// Trailing JSON value → 400
+	w = doReq(t, handler, "POST", "/v1/events",
+		strings.NewReader(`{"event_type":"x","payload":{}}{"extra":true}`),
+		map[string]string{"Authorization": "Bearer " + token, "Idempotency-Key": idemKey, "Content-Type": "application/json"})
 	assertStatus(t, w, http.StatusBadRequest)
 
 	// Invalid JSON → 400
@@ -556,6 +579,7 @@ func TestIngestConcurrencySameKey(t *testing.T) {
 	var wg sync.WaitGroup
 	statuses := make([]int, n)
 	ids := make([]string, n)
+	decodeErrs := make([]error, n)
 	var mu sync.Mutex
 
 	for i := 0; i < n; i++ {
@@ -566,10 +590,13 @@ func TestIngestConcurrencySameKey(t *testing.T) {
 			w := doReq(t, handler, "POST", "/v1/events",
 				strings.NewReader(body),
 				map[string]string{"Authorization": "Bearer " + token, "Idempotency-Key": idemKey, "Content-Type": "application/json"})
+			var ev api.EventResponse
+			decodeErr := json.Unmarshal(w.Body.Bytes(), &ev)
 			mu.Lock()
 			statuses[idx] = w.Code
-			var ev api.EventResponse
-			_ = json.Unmarshal(w.Body.Bytes(), &ev)
+			if decodeErr != nil {
+				decodeErrs[idx] = fmt.Errorf("goroutine %d decode: %w", idx, decodeErr)
+			}
 			ids[idx] = ev.ID
 			mu.Unlock()
 		}(i)
@@ -581,6 +608,9 @@ func TestIngestConcurrencySameKey(t *testing.T) {
 	okCount := 0
 	firstID := ""
 	for i := 0; i < n; i++ {
+		if decodeErrs[i] != nil {
+			t.Fatal(decodeErrs[i])
+		}
 		switch statuses[i] {
 		case http.StatusAccepted:
 			accepted++
@@ -589,12 +619,13 @@ func TestIngestConcurrencySameKey(t *testing.T) {
 		default:
 			t.Fatalf("unexpected status %d for goroutine %d", statuses[i], i)
 		}
-		if ids[i] != "" {
-			if firstID == "" {
-				firstID = ids[i]
-			} else if ids[i] != firstID {
-				t.Fatalf("goroutine %d id = %q, want %q", i, ids[i], firstID)
-			}
+		if ids[i] == "" {
+			t.Fatalf("goroutine %d returned empty event id", i)
+		}
+		if firstID == "" {
+			firstID = ids[i]
+		} else if ids[i] != firstID {
+			t.Fatalf("goroutine %d id = %q, want %q", i, ids[i], firstID)
 		}
 	}
 	if accepted != 1 {
@@ -664,7 +695,7 @@ func TestRotateSecretGraceBounds(t *testing.T) {
 		map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/json"})
 	assertStatus(t, w3, http.StatusBadRequest)
 
-	// Empty body → 200 (default grace)
+	// Empty JSON object → 200 (default grace)
 	w4 := doReq(t, handler, "POST", "/v1/endpoints/"+created.ID+"/rotate-secret",
 		strings.NewReader(`{}`),
 		map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/json"})
@@ -673,6 +704,17 @@ func TestRotateSecretGraceBounds(t *testing.T) {
 	requireJSON(t, w4, &rotated)
 	if rotated.Secret == "" {
 		t.Fatal("expected one-time new secret on rotate")
+	}
+
+	// Truly empty body → 200 (default grace)
+	w5 := doReq(t, handler, "POST", "/v1/endpoints/"+created.ID+"/rotate-secret",
+		nil,
+		map[string]string{"Authorization": "Bearer " + token})
+	assertStatus(t, w5, http.StatusOK)
+	var rotatedEmpty api.EndpointWithSecret
+	requireJSON(t, w5, &rotatedEmpty)
+	if rotatedEmpty.Secret == "" {
+		t.Fatal("expected one-time new secret on rotate with empty body")
 	}
 }
 
