@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dhjohan/relayd/internal/config"
 )
@@ -18,6 +19,10 @@ var envKeys = []string{
 	"RELAYD_DATABASE_URL",
 	"RELAYD_DB_MAX_CONNS",
 	"RELAYD_MASTER_KEY",
+	"RELAYD_WORKER_CONCURRENCY",
+	"RELAYD_WORKER_POLL_INTERVAL",
+	"RELAYD_SHUTDOWN_TIMEOUT",
+	"RELAYD_ALLOW_PRIVATE_IPS",
 }
 
 func testMasterKey() string {
@@ -65,6 +70,18 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.MasterKey != testMasterKey() {
 		t.Error("MasterKey was not carried through")
+	}
+	if cfg.WorkerConcurrency != 64 {
+		t.Errorf("WorkerConcurrency = %d, want 64", cfg.WorkerConcurrency)
+	}
+	if cfg.WorkerPollInterval != 100*time.Millisecond {
+		t.Errorf("WorkerPollInterval = %v, want 100ms", cfg.WorkerPollInterval)
+	}
+	if cfg.ShutdownTimeout != 15*time.Second {
+		t.Errorf("ShutdownTimeout = %v, want 15s", cfg.ShutdownTimeout)
+	}
+	if cfg.AllowPrivateIPs {
+		t.Error("AllowPrivateIPs = true, want the false default (SSRF guard on)")
 	}
 }
 
@@ -225,6 +242,103 @@ func TestLoadRejectsInvalidDBMaxConns(t *testing.T) {
 			_, err := config.Load("")
 			if err == nil || !strings.Contains(err.Error(), "RELAYD_DB_MAX_CONNS") {
 				t.Fatalf("expected RELAYD_DB_MAX_CONNS error for %q, got %v", value, err)
+			}
+		})
+	}
+}
+
+func TestLoadWorkerSettings(t *testing.T) {
+	setRequiredBaseline(t)
+	t.Setenv("RELAYD_WORKER_CONCURRENCY", "16")
+	t.Setenv("RELAYD_WORKER_POLL_INTERVAL", "250ms")
+	t.Setenv("RELAYD_SHUTDOWN_TIMEOUT", "30s")
+	t.Setenv("RELAYD_ALLOW_PRIVATE_IPS", "true")
+
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatalf("Load(): unexpected error: %v", err)
+	}
+	if cfg.WorkerConcurrency != 16 {
+		t.Errorf("WorkerConcurrency = %d, want 16", cfg.WorkerConcurrency)
+	}
+	if cfg.WorkerPollInterval != 250*time.Millisecond {
+		t.Errorf("WorkerPollInterval = %v, want 250ms", cfg.WorkerPollInterval)
+	}
+	if cfg.ShutdownTimeout != 30*time.Second {
+		t.Errorf("ShutdownTimeout = %v, want 30s", cfg.ShutdownTimeout)
+	}
+	if !cfg.AllowPrivateIPs {
+		t.Error("AllowPrivateIPs = false, want true")
+	}
+}
+
+func TestLoadRejectsInvalidWorkerConcurrency(t *testing.T) {
+	for _, value := range []string{"", "0", "-2", "many"} {
+		t.Run("value="+value, func(t *testing.T) {
+			setRequiredBaseline(t)
+			t.Setenv("RELAYD_WORKER_CONCURRENCY", value)
+
+			_, err := config.Load("")
+			if err == nil || !strings.Contains(err.Error(), "RELAYD_WORKER_CONCURRENCY") {
+				t.Fatalf("expected RELAYD_WORKER_CONCURRENCY error for %q, got %v", value, err)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidDurations(t *testing.T) {
+	tests := []struct {
+		key string
+		min string
+	}{
+		{"RELAYD_WORKER_POLL_INTERVAL", "1ms"},
+		{"RELAYD_SHUTDOWN_TIMEOUT", "1s"},
+	}
+	for _, tc := range tests {
+		for _, value := range []string{"", "0s", "fast", "100"} {
+			t.Run(tc.key+"="+value, func(t *testing.T) {
+				setRequiredBaseline(t)
+				t.Setenv(tc.key, value)
+
+				_, err := config.Load("")
+				if err == nil || !strings.Contains(err.Error(), tc.key) {
+					t.Fatalf("expected %s error for %q, got %v", tc.key, value, err)
+				}
+			})
+		}
+	}
+}
+
+func TestLoadAllowPrivateIPsStrictBoolean(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		want    bool
+		wantErr bool
+	}{
+		{value: "false", want: false},
+		{value: "FALSE", want: false},
+		{value: "true", want: true},
+		{value: "True", want: true},
+		{value: "", wantErr: true},
+		{value: "yes", wantErr: true},
+		{value: "1", wantErr: true},
+	} {
+		t.Run("value="+tc.value, func(t *testing.T) {
+			setRequiredBaseline(t)
+			t.Setenv("RELAYD_ALLOW_PRIVATE_IPS", tc.value)
+
+			cfg, err := config.Load("")
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "RELAYD_ALLOW_PRIVATE_IPS") {
+					t.Fatalf("expected RELAYD_ALLOW_PRIVATE_IPS error for %q, got %v", tc.value, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load(): unexpected error: %v", err)
+			}
+			if cfg.AllowPrivateIPs != tc.want {
+				t.Errorf("AllowPrivateIPs = %v, want %v", cfg.AllowPrivateIPs, tc.want)
 			}
 		})
 	}

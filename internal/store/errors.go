@@ -19,6 +19,13 @@ var (
 	// ErrIdempotencyConflict means an idempotency key was reused with a
 	// different raw request payload hash.
 	ErrIdempotencyConflict = errors.New("store: idempotency key conflict")
+
+	// ErrLeaseLost means a worker tried to record an outcome for a delivery
+	// whose lease it no longer holds: the lease expired, the reaper requeued
+	// the row, and another worker claimed it. The attempt itself is still
+	// recorded (it happened), but the status transition is refused so the
+	// current owner's state cannot be clobbered.
+	ErrLeaseLost = errors.New("store: delivery lease no longer held")
 )
 
 var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)

@@ -425,7 +425,26 @@ func (s *EndpointStore) OpenSecrets(ctx context.Context, tenantID, endpointID st
 		}
 		return EndpointSecrets{}, fmt.Errorf("select endpoint secrets: %w", err)
 	}
+	return s.openSealedSecrets(eid, curEnc, prevEnc, expiresAt)
+}
 
+// OpenDeliverySecrets decrypts the secret columns a worker received with a
+// claimed delivery (secret_enc, prev_secret_enc, prev_secret_expires_at), so
+// signing needs no extra endpoint lookup. The AAD and rotation-grace rules are
+// the same as OpenSecrets; they live here so the worker cannot drift from
+// them. The secrets stay in memory for the duration of one send.
+func (s *EndpointStore) OpenDeliverySecrets(endpointID string, secretEnc, prevSecretEnc []byte, prevSecretExpiresAt *time.Time) (EndpointSecrets, error) {
+	eid, ok := normalizeUUID(endpointID)
+	if !ok {
+		return EndpointSecrets{}, fmt.Errorf("%w: endpoint id must be a uuid", ErrInvalidInput)
+	}
+	return s.openSealedSecrets(eid, secretEnc, prevSecretEnc, prevSecretExpiresAt)
+}
+
+// openSealedSecrets decrypts the current secret and, when one exists and is
+// still inside its rotation grace window, the previous secret. aad is the
+// canonical lowercase endpoint UUID the secrets were sealed with.
+func (s *EndpointStore) openSealedSecrets(eid string, curEnc, prevEnc []byte, prevExpiresAt *time.Time) (EndpointSecrets, error) {
 	aad := []byte(eid)
 	curPlain, err := s.env.Open(curEnc, aad)
 	if err != nil {
@@ -433,7 +452,7 @@ func (s *EndpointStore) OpenSecrets(ctx context.Context, tenantID, endpointID st
 	}
 	out := EndpointSecrets{Current: string(curPlain)}
 
-	if len(prevEnc) > 0 && expiresAt != nil && expiresAt.After(s.clock.Now().UTC()) {
+	if len(prevEnc) > 0 && prevExpiresAt != nil && prevExpiresAt.After(s.clock.Now().UTC()) {
 		prevPlain, err := s.env.Open(prevEnc, aad)
 		if err != nil {
 			return EndpointSecrets{}, fmt.Errorf("open previous secret: %w", err)

@@ -40,8 +40,10 @@ test:
 ## test-integration: integration tests against a real Postgres. Requires
 ## RELAYD_DATABASE_URL (start one with `docker compose up -d`). The suite is
 ## behind the `integration` build tag, so `make test` never touches it.
+## Packages run serially (-p 1): every integration package resets the one
+## shared schema, so concurrent test binaries would trample each other.
 test-integration:
-	$(GO) test -race -tags=integration ./...
+	$(GO) test -race -tags=integration -count=1 -p 1 ./...
 
 ## audit: reachable-dependency vulnerability scan (govulncheck)
 audit:
