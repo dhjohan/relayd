@@ -40,21 +40,31 @@ event detail includes the payload, which must never be logged. The
 validates every resolved address at dial time via `net.Dialer.Control`
 (defeating DNS rebinding; private/loopback/link-local/multicast/unspecified
 rejected unless `AllowPrivateIPs`), never follows redirects, ignores
-environment proxies, and caps response-body reads. It is not yet wired into a
-worker. The **fair `SKIP LOCKED` claim** (`ClaimStore` in
-`internal/store/claim.go`) atomically takes batches of due deliveries in a
-single statement: per-endpoint ranking (`is_retry ASC`, then `next_attempt_at
-ASC`), per-endpoint concurrency caps (`max_concurrency - in-flight`),
-round-robin batch pick, `FOR UPDATE SKIP LOCKED` lock, and a `processing`
-flip with a 30-second lease and the worker identity. Eligibility gates on
-`enabled`, soft-delete, and circuit state (`closed`, or `open` past
-`circuit_open_until`, or `half_open` with a missing/expired probe lease);
-exhausted deliveries (`attempt_count >= max_attempts`) are never claimed. It
-returns the delivery plus decryption-ready endpoint metadata (secrets stay
-encrypted). It is not yet wired into a worker. **Not yet landed:** the worker
-pool, lease reaper, retry/backoff scheduling, circuit breaker transitions,
-DLQ, metrics, and the k6 loadtest. Verify the current tree before assuming
-anything.
+environment proxies, and caps response-body reads. The **fair `SKIP LOCKED`
+claim** (`ClaimStore` in `internal/store/claim.go`) atomically takes batches
+of due deliveries in a single statement: per-endpoint ranking (`is_retry ASC`,
+then `next_attempt_at ASC`), per-endpoint concurrency caps
+(`max_concurrency - in-flight`), round-robin batch pick, `FOR UPDATE SKIP
+LOCKED` lock, and a `processing` flip with a 30-second lease and the worker
+identity. Eligibility gates on `enabled`, soft-delete, and circuit state
+(`closed`, or `open` past `circuit_open_until`, or `half_open` with a
+missing/expired probe lease); exhausted deliveries
+(`attempt_count >= max_attempts`) are never claimed. The **worker pool**
+(`internal/worker`) claims batches and delivers them: per delivery it fetches
+the payload, decrypts secrets (AAD = canonical endpoint UUID), signs Standard
+Webhooks headers, sends, and records the attempt; outcomes go through
+`OutcomeStore` (`Complete` → delivered; `Reschedule` → pending with a fixed
+delay or `dead_letter` when exhausted; `Release` → unstarted rows back to
+pending on graceful shutdown), all lease-guarded with `ErrLeaseLost` so a
+stalled worker cannot clobber the new owner. The **lease reaper** reclaims
+expired leases (crash recovery; at-least-once). `--mode worker|all` runs the
+pool (`RELAYD_WORKER_CONCURRENCY`, `RELAYD_WORKER_POLL_INTERVAL`,
+`RELAYD_SHUTDOWN_TIMEOUT`, `RELAYD_ALLOW_PRIVATE_IPS`). Integration runs use
+`-p 1`: every integration package resets the one shared schema, so test
+binaries must not run concurrently. **Not yet landed:** retry/backoff
+scheduling (full jitter + `Retry-After`; failures currently use a fixed
+delay), circuit-breaker transitions, DLQ replay, metrics, and the k6
+loadtest. Verify the current tree before assuming anything.
 
 ## Repository checks (runnable today)
 
