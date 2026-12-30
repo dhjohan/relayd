@@ -144,4 +144,6 @@ jobs:
           go-version-file: go.mod
 
       - name: Integration tests (real Postgres)
-        run: go test -race -tags=integration -count=1 ./...
+        # -p 1: every integration package resets the one shared database
+        # schema, so the test binaries must not run concurrently.
+        run: go test -race -tags=integration -count=1 -p 1 ./...

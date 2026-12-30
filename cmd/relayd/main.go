@@ -23,10 +23,10 @@ import (
 	"github.com/dhjohan/relayd/internal/clock"
 	"github.com/dhjohan/relayd/internal/config"
 	"github.com/dhjohan/relayd/internal/crypto"
+	"github.com/dhjohan/relayd/internal/sender"
 	"github.com/dhjohan/relayd/internal/store"
+	"github.com/dhjohan/relayd/internal/worker"
 )
-
-const shutdownTimeout = 15 * time.Second
 
 func main() {
 	if err := dispatch(os.Args[1:], os.Stdout, os.Stderr); err != nil {
@@ -167,12 +167,43 @@ func runServer(args []string, stdout io.Writer) error {
 	}
 
 	if cfg.Mode == config.ModeWorker || cfg.Mode == config.ModeAll {
-		slog.Info("worker mode enabled", "note", "worker pool lands in a later step; running idle")
+		workerID, err := worker.DefaultWorkerID()
+		if err != nil {
+			return fmt.Errorf("derive worker id: %w", err)
+		}
+		wp, err := worker.NewPool(worker.Config{
+			WorkerID:        workerID,
+			Concurrency:     cfg.WorkerConcurrency,
+			PollInterval:    cfg.WorkerPollInterval,
+			ShutdownTimeout: cfg.ShutdownTimeout,
+		}, worker.Deps{
+			Claims:    store.NewClaimStore(pool),
+			Outcomes:  store.NewOutcomeStore(pool),
+			Events:    store.NewEventStore(pool),
+			Endpoints: endpointStore,
+			Sender: sender.NewClient(sender.Config{
+				AllowPrivateIPs: cfg.AllowPrivateIPs,
+			}),
+			Logger: slog.Default(),
+		})
+		if err != nil {
+			return fmt.Errorf("init worker pool: %w", err)
+		}
+		go func() {
+			if err := wp.Run(ctx); err != nil {
+				errCh <- err
+			}
+		}()
+		slog.Info("worker pool started",
+			"worker_id", workerID,
+			"concurrency", cfg.WorkerConcurrency,
+			"allow_private_ips", cfg.AllowPrivateIPs,
+		)
 	}
 
 	select {
 	case <-ctx.Done():
-		slog.Info("shutdown signal received", "timeout", shutdownTimeout.String())
+		slog.Info("shutdown signal received", "timeout", cfg.ShutdownTimeout.String())
 	case err := <-errCh:
 		if err != nil {
 			return fmt.Errorf("http server: %w", err)
@@ -181,7 +212,7 @@ func runServer(args []string, stdout io.Writer) error {
 	}
 
 	if srv != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			return fmt.Errorf("graceful shutdown: %w", err)
