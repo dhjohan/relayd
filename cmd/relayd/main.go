@@ -152,20 +152,11 @@ func runServer(args []string, stdout io.Writer) error {
 		deliveries: store.NewDeliveryStore(pool),
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 
-	var srv *http.Server
-	if cfg.Mode == config.ModeAPI || cfg.Mode == config.ModeAll {
-		srv = newServer(cfg, api.NewControlPlaneRouter(store.Readiness(pool), adapter.deps()))
-		go func() {
-			err := srv.ListenAndServe()
-			if errors.Is(err, http.ErrServerClosed) {
-				err = nil
-			}
-			errCh <- err
-		}()
-	}
-
+	// Build the worker pool FIRST (ModeAll): a NewPool failure must not leave the
+	// HTTP server already listening.
+	var workerDone chan struct{}
 	if cfg.Mode == config.ModeWorker || cfg.Mode == config.ModeAll {
 		workerID, err := worker.DefaultWorkerID()
 		if err != nil {
@@ -189,9 +180,11 @@ func runServer(args []string, stdout io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("init worker pool: %w", err)
 		}
+		workerDone = make(chan struct{})
 		go func() {
+			defer close(workerDone)
 			if err := wp.Run(ctx); err != nil {
-				errCh <- err
+				errCh <- fmt.Errorf("worker pool: %w", err)
 			}
 		}()
 		slog.Info("worker pool started",
@@ -201,24 +194,48 @@ func runServer(args []string, stdout io.Writer) error {
 		)
 	}
 
+	var srv *http.Server
+	if cfg.Mode == config.ModeAPI || cfg.Mode == config.ModeAll {
+		srv = newServer(cfg, api.NewControlPlaneRouter(store.Readiness(pool), adapter.deps()))
+		go func() {
+			err := srv.ListenAndServe()
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			}
+			if err != nil {
+				errCh <- fmt.Errorf("http server: %w", err)
+				return
+			}
+			errCh <- nil
+		}()
+	}
+
+	var runErr error
 	select {
 	case <-ctx.Done():
 		slog.Info("shutdown signal received", "timeout", cfg.ShutdownTimeout.String())
 	case err := <-errCh:
-		if err != nil {
-			return fmt.Errorf("http server: %w", err)
-		}
-		return nil
+		runErr = err
+		// Cancel ctx so a running worker stops claiming and drains before
+		// defer pool.Close() fires (e.g. HTTP server failed to bind).
+		stop()
 	}
 
 	if srv != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			return fmt.Errorf("graceful shutdown: %w", err)
+		if err := srv.Shutdown(shutdownCtx); err != nil && runErr == nil {
+			runErr = fmt.Errorf("graceful shutdown: %w", err)
 		}
 	}
 
+	if workerDone != nil {
+		<-workerDone
+	}
+
+	if runErr != nil {
+		return runErr
+	}
 	slog.Info("shutdown complete")
 	return nil
 }
